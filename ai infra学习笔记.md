@@ -495,9 +495,207 @@ std::vector<int> b; b.reserve(4); // size=0,  一个元素都没有，容量 4
 
 2.
 
-g++ -c实际执行了编译加汇编的动作，由.cpp - .s - .o三个路径
+g++ -c实际执行了编译加汇编的动作，由.cpp - .s - .o三个路径，我们常说的编译实际上是编译加汇编的综合
 
-源码兼容不代表二进制兼容，经常会出现ABI不兼容的情况
+编译通过不代表实现存在，源码兼容不代表二进制兼容（ABI，二进制层面的调用规定、名称修饰、对象布局和标准库类型实现等等），经常会出现ABI不兼容的情况
 
 Linux 动态库搜索会受到二进制的 RPATH/RUNPATH、`LD_LIBRARY_PATH`、系统缓存与默认目录影响。临时设置 `LD_LIBRARY_PATH` 适合诊断，不应成为掩盖安装布局问题的长期万能方案。
 
+`LD_LIBRARY_PATH` 是“临时告诉加载器去哪找”，而 RPATH/`ldconfig` 是“让二进制自己知道去哪找”。
+
+前者是诊断工具，后者才是部署方案。
+
+```c++
+# 库随手扔在 /opt/myapp/lib，程序根本不知道去哪找
+cp libfoo.so /opt/myapp/lib/
+
+# 于是要求每个使用者都先 export 一下
+export LD_LIBRARY_PATH=/opt/myapp/lib:$LD_LIBRARY_PATH
+./app        # 好了
+    
+/*
+export LD_LIBRARY_PATH=/opt/myapp/lib:$LD_LIBRARY_PATH = "在这个终端里，先到 /opt/myapp/lib 找库，找不到再用原来的路径"。
+
+export 保证子进程能看见它；放在前面保证新库优先；保留 $LD_LIBRARY_PATH 保证不破坏已有配置。 但它只活在这个 shell 里 —— 这正是它适合诊断、不适合部署的原因。
+*/
+```
+
+3.模板：编译期的代码生成器
+
+```c++
+template <typename T>
+T add(T lhs, T rhs) {
+    return lhs + rhs;
+}
+
+auto i = add(1, 2);        // 实例化 add<int>
+auto f = add(1.0f, 2.0f);  // 实例化 add<float>
+
+//类型变成了参数，typename和class完全一样
+//auto就是编译期类型推导的作用
+
+template <typename T, std::size_t N>
+T sum(const std::array<T, N>& values) {
+    T result{};
+    for (const T& value : values) {
+        result += value;
+    }
+    return result;
+}
+
+//参数类型是 std::array<T, N>：元素类型 T、长度 N 的定长数组
+//T result{};实际上就是定义了一个T类型的变量result，然后进行初始化
+```
+
+模板的本质不是复用代码，而是用代码生成代码，代价是编译时间和体积，收益是零运行时开销的类型安全
+
+模板必须把声明和定义都放在头文件
+
+4.举个例子说明一下编译和链接的区别
+
+```c++
+// add.h
+int add(int, int);        // 只有声明 ✓ 足够
+
+
+// main.cpp，只有调用没有实现
+auto x = add(1, 2);       // 编译器的产出：
+                          //   mov edi, 1
+                          //   mov esi, 2
+                          //   call _Z3addii     ← 只写“去调这个符号”
+
+//app.cpp
+int add(int x, int y){
+    return x + y;
+}
+```
+
+编译 `main.cpp` 时，编译器只看到 `add.h` 复制过来的**声明**，于是它生成一条 `call _Z3addii`，并在 `main.o` 里留下一条欠条 `U _Z3addii`。
+
+编译 `add.cpp` 时，编译器看到的是**声明 + 函数体**，于是生成真正的机器码，并在 `add.o` 里记下 `T _Z3addii`。
+
+链接器把所有 `.o` 的符号表合成一张全局表，逐个把 `U` 和 `T` 配对，配对成功后把 `call` 后面的 4 字节地址填上。配不上就报 `undefined reference`。
+
+**而“返回值不能重载”是另一件事**：它源于 C++ 语言规定“重载决议不考虑返回类型”（编译器无法从 `f(1)` 这个表达式判断你要哪个），和链接器无关；mangling 不编码返回类型，只是这条规则在二进制层面的自然结果
+
+5.STL容器与迭代器
+
+有序树就是平衡二叉搜索树，主流实现是红黑树
+
+deque结构是一块块buffer + 一个中控数组
+
+```c++
+          2(B)
+        /      \
+     1(B)      4(B)
+              /    \
+           3(R)    5(R)
+           
+//红黑树的叶子指的是外部空节点NIL，也叫哨兵 外部节点           
+           
+           
+           
+           
+              ┌─ 中控数组（map）：存每块的首地址 ─┐
+              │                                   │
+              ▼                                   │
+     ┌────────┬────────┬────────┐                │
+ map │  p0    │  p1    │  p2    │                │
+     └───┬────┴───┬────┴───┬────┘                │
+         │        │        │                     
+         ▼        ▼        ▼                     
+ 块0: [ _  _  1  2 ]   ← 每块固定大小（libstdc++ 默认 512 字节）
+ 块1: [ 3  4  5  6 ]      对 int 就是 128 个/块
+ 块2: [ 7  _  _  _ ]
+       └── 头尾预留空位，方便两端插入
+```
+
+6.最小CMake项目
+
+CMake是构建系统生成器，项目的构建说明书，不是编译器也不是构建工具本身，是生成构建工具的规则文件
+
+打个比方，**CMake 是“菜谱翻译器”，Make 是“厨师”。** 你写一份 CMakeLists.txt（中文菜谱），CMake 把它翻译成 make 能看懂的形式（Makefile），厨师（make）照着做。
+
+```cmake
+cmake_minimum_required(VERSION 3.20)
+project(vector_ops LANGUAGES CXX)
+
+add_library(vector_ops src/vector_ops.cpp)
+target_include_directories(vector_ops PUBLIC include)
+target_compile_features(vector_ops PUBLIC cxx_std_20)
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(vector_ops PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+```
+
+CMakeLists.txt回答了
+
+1. 这个项目叫什么、用什么语言、要什么版本的 CMake
+2. 要产出哪些**目标**（可执行文件 / 库）
+3. 每个目标由哪些源文件构成
+4. 每个目标需要什么**头文件路径、C++ 标准、编译选项、依赖库**
+
+现代 CMake 的核心是 **target**。用 `target_include_directories`、`target_link_libraries`、`target_compile_features` 描述依赖，少用全局的 `include_directories` 和手工拼接编译命令。
+
+7.高性能并发优化前，首先保证正确性，并使用 ThreadSanitizer 等工具检查数据竞争。
+
+互斥锁保证临界区互斥，原子类型适合简单共享状态，条件变量用于等待状态变化。不要把 `volatile` 当作线程同步工具；它不提供原子性或线程间 happens-before 关系。
+
+原子性就是说一个操作要么全部完成，要么完全没发生，中间状态别人看不见
+
+#### 2.7 Python与C++互操作
+
+1.跨语言并不自动变快。一次调用要做参数检查、类型/布局转换、可能的数据复制和异常翻译。如果每个元素都跨一次边界，绑定开销可能完全吞掉原生计算收益。理想接口通常传递一个批次或连续缓冲区。
+
+2.核心原则是跨语言边界不要转移所有权，谁分配，谁释放
+
+3.`pybind11`：自然地绑定 C++ 接口
+
+绑定可以写得很自然，但边界上要核对的事反而更多了
+
+|              | 6.2 `ctypes`                | 6.3 `pybind11`                          |
+| ------------ | --------------------------- | --------------------------------------- |
+| 干什么       | **调用别人已经编好的 C 库** | **把你自己的 C++ 变成一个 Python 模块** |
+| 需要编译吗   | ❌ 直接加载 `.so`            | ✅ 要编译扩展                            |
+| 能暴露什么   | 只有 C ABI（函数、POD）     | **函数、类、方法、异常、STL、numpy**    |
+| 谁做类型转换 | 你手写 `argtypes`（运行时） | 编译器（**编译期**生成转换代码）        |
+
+4.什么是零拷贝
+
+零拷贝指的是“传地址、不传数据”：共享同一块内存，而非复制一份，让两个组件看同一块内存，而不是各存一份
+
+它要求双方对以下契约达成一致：
+
+```c++
+地址 + 元素类型 + 形状 + 步长 + 设备 + 生命周期 + 可变性
+```
+
+#### 2.8 linux基础
+
+1.文件目录文本流
+
+```bash
+python train.py >train.log 2>train.err       # 分别重定向
+python train.py >train.all.log 2>&1           # 合并输出
+rg 'loss=' train.log | tail -n 20
+
+          ┌──────────────┐
+  键盘 ──►│  0  stdin    │
+          │              │
+          │  1  stdout   │──► 正常输出（print / printf）
+          │              │
+          │  2  stderr   │──► 错误/警告（traceback / warnings）
+          └──────────────┘
+          
+```
+
+| 片段             | 含义                                                         |
+| ---------------- | ------------------------------------------------------------ |
+| `>train.log`     | stdout 写进 `train.log`（文件不存在就创建，存在就清空）      |
+| `2>train.err`    | stderr 写进 `train.err`                                      |
+| `>train.all.log` | 先把 stdout 指向文件                                         |
+| `2>&1`           | 让 fd 2 指向“fd 1 此刻指向的地方”，也就是同一个文件，效果是两个流都进同一个文件，按时间顺序交错。 |
+
+7.2 引号、变量与退出码
