@@ -698,4 +698,50 @@ rg 'loss=' train.log | tail -n 20
 | `>train.all.log` | 先把 stdout 指向文件                                         |
 | `2>&1`           | 让 fd 2 指向“fd 1 此刻指向的地方”，也就是同一个文件，效果是两个流都进同一个文件，按时间顺序交错。 |
 
-7.2 引号、变量与退出码
+2.引号、变量与退出码
+
+```bash
+name='experiment 01'
+printf '%s\n' "$name"   # 双引号：变量展开，但整体保留为一个参数 → experiment 01
+printf '%s\n' '$name'   # 单引号：不展开，原样输出 → $name
+printf '%s\n' $name     # 不加引号：按空格拆成两个参数 → experiment / 01
+```
+
+未加引号的变量可能发生单词分割和通配符展开。Shell 脚本中几乎总应写 `"$variable"`。
+
+```bash
+python check_data.py
+status=$?
+printf 'exit code: %s\n' "$status"
+
+```
+
+`$?` 取上一条命令的退出码，必须紧接着取，中间再跑任何命令就会覆盖
+
+脚本里常用 `if ! cmd; then`、`cmd || exit 1` 做判断。
+
+注意：在shell脚本里面，1表示失败是假值，0表示成功是真值，`||` 是短路或，先判断左边，左边成功就结束，左边失败才执行右边
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+```
+
+-e：未处理的失败 → 立即退出
+
+-u：使用未定义变量时报错并退出（防止变量拼错变成空字符串）
+
+-o pipefail 连起来读：启用名为 pipefail 的选项
+
+3.权限模型
+
+```bash
+ls -l script.sh
+# -rwxr-x---  owner group ... script.sh
+
+chmod u+x script.sh          # 给所有者增加执行权限
+chmod 640 config.yaml        # owner: rw, group: r, other: none
+
+```
+
+r/w/x 对文件分别表示读、写、执行；对目录则表示列出名称、修改目录项、穿越目录。权限问题先用 ls -l、id 和父目录权限定位，不要习惯性 chmod 777
