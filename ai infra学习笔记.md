@@ -742,6 +742,108 @@ ls -l script.sh
 chmod u+x script.sh          # 给所有者增加执行权限
 chmod 640 config.yaml        # owner: rw, group: r, other: none
 
+# u+x是chmod的符号模式，含义是给user增加execute权限，u代表所有者，+代表增加，x代表执行
+
+# 640 chmod的八进制数字模式，三位分别对应所有者/组/其他，r=4 w=2 x=1，6=4+2，所以权限分别是读+写，只读和无权限
 ```
 
 r/w/x 对文件分别表示读、写、执行；对目录则表示列出名称、修改目录项、穿越目录。权限问题先用 ls -l、id 和父目录权限定位，不要习惯性 chmod 777
+
+4.linux进程的处理原则：
+
+①优先使用 `SIGTERM`，让程序有机会保存 checkpoint、释放共享资源和刷新日志。`SIGKILL` 无法被捕获或清理
+
+②长期远程任务可使用 `tmux` 或集群调度系统，而不是仅依赖 SSH 终端：
+
+```bash
+tmux new -s train
+# Ctrl-b d：退出但保持会话
+tmux attach -t train
+```
+
+③常见的命令
+
+| 问题     | 常用命令                             |
+| :------- | :----------------------------------- |
+| CPU/负载 | `top`、`uptime`、`mpstat`            |
+| 进程内存 | `ps`、`top`、`pmap -x PID`           |
+| 系统内存 | `free -h`、`vmstat`                  |
+| 磁盘容量 | `df -h`                              |
+| 目录占用 | `du -sh PATH`、`du -h --max-depth=1` |
+| 文件 I/O | `iostat`、`iotop`                    |
+| 监听端口 | `ss -lntp`                           |
+| 连接测试 | `curl -v URL`、`nc -vz HOST PORT`    |
+
+“内存不够”至少可能指主机 RAM、GPU 显存、共享内存 `/dev/shm`、进程地址空间限制或磁盘满。先确认资源种类再行动
+
+5.环境变量：环境变量由父进程传给子进程。修改 `~/.bashrc` 不会神奇地改变已经运行的终端、IDE 或服务。环境变量在进程创建的那一刻被“快照”复制，之后父进程再改，子进程也看不到。
+
+```bash
+export CUDA_HOME=/usr/local/cuda
+export PATH="$CUDA_HOME/bin:$PATH"
+export LD_LIBRARY_PATH="$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
+
+env | sort
+which nvcc
+type -a python
+
+# ${LD_LIBRARY_PATH:-}表示 检查 LD_LIBRARY_PATH 有没有定义/为空
+# 检查的是 LD_LIBRARY_PATH 自己，不是 CUDA_HOME。它的作用是避免变量为空时拼出一个以冒号结尾的路径 —— 而空路径元素在 ld.so 眼里等于“当前目录”，既是 bug 也是安全隐患。
+```
+
+```
+┌─────────────────────────────────────────┐
+│ shell 内部变量（只存在于 bash 自己的内存里）   │
+│   FOO=bar                               │
+│   echo $FOO   →  bar   ✅                │
+└─────────────────────────────────────────┘
+                    │ export FOO
+                    ▼
+┌─────────────────────────────────────────┐
+│ 环境变量（会被复制给子进程）                 │
+│   子进程 python 里 os.environ['FOO'] → bar ✅ │
+└─────────────────────────────────────────┘
+```
+
+export的作用是把这个变量登记到环境变量表中，这样 fork + exec 出来的子进程能继承它。
+
+6.调试原生程序
+
+```bash
+g++ -g -O0 main.cpp -o app
+gdb ./app
+
+
+g++  -g  -O0  main.cpp  -o  app
+ │    │   │      │       │   │
+ │    │   │      │       │   └── ④ 输出文件名：app
+ │    │   │      │       └────── ③ 选项 -o：表示"下一个词是输出文件名"
+ │    │   │      └────────────── ② 输入的源文件
+ │    │   └───────────────────── ③ 选项 -O0：优化等级 0（不优化）
+ │    └───────────────────────── ② 选项 -g：生成调试信息
+ └────────────────────────────── ① 程序名：C++ 编译器
+```
+
+-O0表示零级优化，不是小写o零
+
+什么是gdb，命令行调试器，GNU Debugger，让程序停下来，检查内部状态
+
+g++表示C++编译器，-g表示生成调试信息 
+
+#### 2.9 环境隔离和GPU软件栈
+
+
+
+#### 2.10实战案例：给python添加一个C++算子
+
+
+
+
+
+### 3.数学基础
+
+
+
+
+
+### 4.Transformer
