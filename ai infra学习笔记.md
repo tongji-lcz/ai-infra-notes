@@ -832,17 +832,179 @@ g++表示C++编译器，-g表示生成调试信息
 
 #### 2.9 环境隔离和GPU软件栈
 
+1.环境隔离就是让每个项目用自己的依赖。 比如项目 A 需要某个库的旧版，项目 B 需要新版。两个项目各用一个环境，就可以各自安装所需版本，切换项目时激活对应的环境。`venv`、conda 和容器的区别在于，它们能管到哪一层。
 
+**补充**：
+
+1. pip是python的包安装工具，负责安装不同的包，例如 python -m pip install numpy，始终用 `python -m pip` 可以减少“运行的是 A 环境的 Python，却调用 B 环境的 pip”这类混淆。
+2. 解释器自始至终都只有一个，虚拟环境调用的也是外部的解释器，当我们用本地的py 3.12创建多个虚拟环境时，即使他们的第三方库不同，但是解释器也是一个
+3. `-m` 让前面的 `python` 找到指定的模块，并把它当作程序执行。你看到的两条命令用的是同一个规则，例如python -m pip install numpy的含义是运行 pip，把 install numpy 交给它处理。
+4. `venv` 从你已有的 Python 出发，conda 可以把 Python 本身作为依赖装进环境。
+
+2.容器不是虚拟机
+
+**Docker 容器可以带着自己的应用和依赖运行，同时借用宿主机的内核和 GPU 驱动**，GPU 容器通常仍使用**宿主机 NVIDIA 驱动**，再通过 NVIDIA Container Toolkit 把设备和驱动库暴露给容器
+
+把宿主机的当前目录挂载到容器里的 `/workspace` 后，**在容器里改这个目录里的文件，宿主机上的文件也会跟着改**。这和 GPU 的例子一样，都是在说明容器可以访问启动时明确提供给它的宿主机资源。
+
+3.GPU软件栈，四个层级
+
+ **GPU 工作、运行现成的 PyTorch 算子、编译自己写的 CUDA 代码，分别靠哪一层软件。** 平时这几层都容易被笼统地叫作「CUDA」，但是要学会区分
+
+| 组件                      | 它负责什么                                                   |
+| ------------------------- | ------------------------------------------------------------ |
+| **NVIDIA Driver**         | 让操作系统和应用能使用 GPU。上一节容器借用的就是宿主机上的这套驱动。 |
+| **CUDA Toolkit**          | 写和编译 CUDA 程序用的开发工具包。里面有 `nvcc`、头文件、调试和性能分析工具。 |
+| **CUDA Runtime 和数学库** | 程序运行时用到的组件。比如 `cudart` 提供分配显存、启动 GPU kernel 的接口，cuBLAS 提供矩阵乘法等运算。 |
+| **cuDNN**                 | 面向深度学习算子的独立加速库，比如提供卷积实现。             |
+
+4.GPU环境诊断顺序
+
+```bash
+# 1. 驱动是否看到设备，nvidia-smi 查询 NVIDIA 驱动，并显示它能看到的 GPU。如果它报错说无法和驱动通信，先查驱动。命令如果是在容器里跑的，还要确认启动容器时有没有把 GPU 提供给它
+nvidia-smi
+
+# 2. 编译工具链来自哪里
+which nvcc
+nvcc --version
+
+# 3. Python 与框架来自哪里
+# 让Python 自己打印可执行文件路径。-c 表示执行引号里的代码。路径可以帮你确认自己用的是系统 Python、.venv，还是某个 conda 环境。
+which python
+python -c 'import sys; print(sys.executable)'
+
+# 4. 框架看到什么
+python - <<'PY'
+import torch
+print("torch:", torch.__version__)
+print("built with CUDA:", torch.version.cuda)
+print("CUDA available:", torch.cuda.is_available())
+print("device count:", torch.cuda.device_count())
+PY
+
+```
 
 #### 2.10实战案例：给python添加一个C++算子
 
+下面用 `pybind11` 实现逐元素缩放，完整走过源码、构建、导入和验证。这个例子只为了展示跨语言链路；真正的数值计算应优先使用成熟向量化库。
 
+**这一小节回答的是，怎样把一个 C++ 函数做成 Python 可以 `import` 并调用的模块？**
+
+
+
+------
+
+一些记录问题
+
+1. CMake 是什么？`CMakeLists.txt` 每行在做什么？
+
+**CMake 是生成构建规则的工具。** 它读取 `CMakeLists.txt`，根据里面的指令找依赖、确定要编译哪些源文件、生成构建规则。接下来运行 `cmake --build build`，构建工具才会按这些规则调用 C++ 编译器，把 `scale.cpp` 构建成 Python 能加载的扩展文件。
+
+| 教程里的这一行                                               | 它的意思                                                     |
+| ------------------------------------------------------------ | ------------------------------------------------------------ |
+| `cmake_minimum_required(VERSION 3.20)`                       | 要求 **CMake** 版本至少是 3.20。                             |
+| `project(fast_scale LANGUAGES CXX)`                          | 项目叫 `fast_scale`，启用 C++ 构建。`CXX` 是 CMake 对 C++ 的写法。 |
+| `find_package(Python COMPONENTS Interpreter Development REQUIRED)` | 找到 Python 解释器和构建扩展需要的开发组件，例如 Python 头文件。`REQUIRED` 表示找不到就报错。 |
+| `find_package(pybind11 CONFIG REQUIRED)`                     | 查找 `pybind11` 提供的 CMake 配置文件。找到后，下面的 `pybind11_add_module` 就可以使用了。 |
+| `pybind11_add_module(fast_scale scale.cpp)`                  | 用 `scale.cpp` 构建一个名叫 `fast_scale` 的 Python 扩展模块。 |
+| `target_compile_features(fast_scale PRIVATE cxx_std_17)`     | 要求构建 `fast_scale` 时至少支持 C++17。`PRIVATE` 表示这项要求只用于构建这个目标本身。 |
+
+这里的 `pybind11_add_module` 会处理 Python 扩展所需的编译设置和文件命名。
+
+2. `PYBIND11_MODULE` 这段在做什么？
+
+**它把已经写好的 C++ 函数 `scale` 注册成 Python 能调用的 `fast_scale.scale`。**
+
+- **`PYBIND11_MODULE(fast_scale, module)`** 是 `pybind11` 提供的 C++ 宏。第一个参数 `fast_scale` 是 Python 里的模块名。第二个参数 `module` 是大括号里可以使用的 C++ 变量，代表正在初始化的 Python 模块。
+- **`module.def("scale", &scale, ...)`** 在模块里注册一个函数。`"scale"` 是给 Python 用户看的函数名，`&scale` 是 C++ 函数 `scale` 的地址，告诉绑定代码实际该调用哪个函数。
+- **`pybind11::arg("input")` 和 `pybind11::arg("factor")`** 给第一个和第二个参数取名字。这样 Python 里除了按位置传参，还可以写 `input=` 和 `factor=`。
+
+所以，Python 加载模块时会先完成注册。等你调用下面这行时，才会执行 C++ 里的乘法循环。
+
+```
+import fast_scale
+
+fast_scale.scale(input=[1.0, 2.0], factor=2.0)  # [2.0, 4.0]
+```
+
+3. NumPy 是什么？
+
+**NumPy 是 Python 的数值计算库。** 它的核心类型 `ndarray` 可以表示一维向量、二维矩阵和更高维的数组。比如把一组数全部乘以 2，可以直接写 `np.array([1.0, 2.0, 3.0]) * 2`。
+
+教程提到 NumPy，是因为它的数值数组有明确的元素类型和数据布局。将来如果把接口改成接收一块连续的 NumPy 数组，C++ 可以直接读取这块数据，省下把 Python 列表逐个转换成 `std::vector` 的开销。
+
+5. `sys.path.insert(0, "build")` 在做什么，build来自于哪里
+
+   ```bash
+   python -m venv .venv
+   source .venv/bin/activate
+   python -m pip install pybind11
+
+   # 第一行cmake指令是配置，第二行cmake指令是编译
+   cmake -S . -B build \
+     -Dpybind11_DIR="$(python -m pybind11 --cmakedir)" \
+     -DCMAKE_BUILD_TYPE=Release
+   cmake --build build --parallel
+
+
+
+   python -m venv .venv
+   source .venv/bin/activate
+   python -m pip install pybind11
+
+   cmake -S . -B build \
+     -Dpybind11_DIR="$(python -m pybind11 --cmakedir)" \
+     -DCMAKE_BUILD_TYPE=Release
+   cmake --build build --parallel
+
+   ```
+
+   ```python
+   # test_scale.py
+   import sys
+
+   sys.path.insert(0, "build")
+   import fast_scale
+
+   actual = fast_scale.scale([1.0, -2.0, 3.5], 2.0)
+   expected = [2.0, -4.0, 7.0]
+   assert actual == expected
+   print(actual)
+
+   ```
+
+   **CMake 负责把 `fast_scale` 扩展构建出来，`sys.path.insert(0, "build")` 负责让 Python 到扩展所在的目录找它。** 两边通过 `build/` 这个目录接起来
+
+   从 `cmake -S . -B build` 开始的三行是**一条命令**。行末的 `\` 告诉 Bash，下一行接着读。
+
+   - **`-S .`** 指定源码目录。`.` 是当前目录，CMake 会自动在这里读取 `CMakeLists.txt`。
+   - **`-B build`** 指定构建目录。CMake 把生成的构建规则等文件放进 `build/`。
+   - **`-Dpybind11_DIR="$(python -m pybind11 --cmakedir)"`** 先让 Bash 执行 `$()` 里的命令，拿到 `.venv` 中 `pybind11` 的 CMake 配置目录，再把这个路径交给 CMake。这样，`CMakeLists.txt` 里的 `find_package(pybind11 CONFIG REQUIRED)` 就知道去哪找。外层的双引号让含空格的路径也能作为一个参数传进去。
+   - **`-DCMAKE_BUILD_TYPE=Release`** 为教程常用的 Make 或 Ninja 单配置构建选择 `Release`，通常会启用编译优化。
+
+------
 
 
 
 ### 3.数学基础
 
+#### 3.1 前置
 
+看到公式能立刻回答三个工程问题，**张量是什么形状、需要多少计算和存储（代价）、怎样实现才稳定**。
+
+#### 3.2 线性代数
+
+1.什么是张量，shape，索引，stride
+
+在 AI Infra 里，可以先把**张量理解成按若干个轴排列的一组数**。有几个轴，就是几维张量。每个轴的长度合起来，就是它的形状 `shape`，标量、向量和矩阵都可以看作张量，举例说明
+
+一个2*3矩阵 `[[1, 2, 3], [4, 5, 6]]`，这个就是一个二维的张量，只是写成了一行，他就是一个2行3列的矩阵
+
+**`stride`（步长）说的是：某个轴的索引加 1，内存位置要移动多少。** `shape` 告诉你每个轴有多长，`stride` 告诉你沿着那个轴怎么找下一个元素，这里的stride是（3，1），行的步长是3，列的步长是1
+
+2.什么是广播
+
+广播：做逐元素运算时，两个张量怎么把元素配对。 形状相同时，相同位置的元素直接配对。形状不同时，如果**满足对齐规则**，就可以广播，也就是在计算中重复使用较短轴上的数据
 
 
 
