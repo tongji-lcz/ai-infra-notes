@@ -1390,6 +1390,178 @@ SGD 是 Stochastic Gradient Descent 的缩写，中文叫随机梯度下降
 
 这也引出了后面两种做法：**梯度裁剪**限制已经过大的梯度，**残差连接**给梯度提供一条更直接的传播路径。
 
+5.非常重要的残差连接
+
+残差连接的标准形式：
+
+\[
+\mathbf{y}=\mathbf{x}+F(\mathbf{x})
+\]
+
+它对输入求导：
+
+\[
+\frac{\partial \mathbf{y}}{\partial \mathbf{x}}
+=
+\mathbf{I}+\frac{\partial F}{\partial \mathbf{x}}
+\]
+
+关键是单位矩阵 \(\mathbf{I}\)：反向传播时梯度里始终有一项不依赖 \(F\) 的雅可比，相当于给梯度提供了一条“恒等高速公路”，缓解深层网络的梯度消失/爆炸。但残差连接不绝对保证稳定，还要配合归一化、初始化、梯度裁剪等。它是连接“梯度消失/爆炸”和“归一化”的桥梁：**残差解决梯度能不能传回去，归一化解决传回去是否数值稳定**。
+
+**##举个例子说明这个问题**
+
+最典型的实例就是 **ResNet 的基本残差块**：输入 \(\mathbf{x}\) 走两条路——一条直接短路到输出，另一条经过两层卷积/全连接得到 \(F(\mathbf{x})\)，最后逐元素相加：
+
+\[
+\mathbf{y}=\mathbf{x}+F(\mathbf{x})
+\]
+
+设输入是一个 2 维向量：
+
+\[
+\mathbf{x}=\begin{bmatrix}1\\2\end{bmatrix}
+\]
+
+残差分支 \(F\) 是一个小 MLP：
+
+\[
+F(\mathbf{x})=W_2\,\mathrm{ReLU}(W_1\mathbf{x}+\mathbf{b}_1)+\mathbf{b}_2
+\]
+
+取：
+
+\[
+W_1=I,\quad \mathbf{b}_1=\begin{bmatrix}-1\\-1\end{bmatrix},\quad
+W_2=\begin{bmatrix}0.5&0\\0&0.5\end{bmatrix},\quad \mathbf{b}_2=\mathbf{0}
+\]
+
+先算隐藏层：
+
+\[
+W_1\mathbf{x}+\mathbf{b}_1=
+\begin{bmatrix}1\\2\end{bmatrix}+
+\begin{bmatrix}-1\\-1\end{bmatrix}
+=
+\begin{bmatrix}0\\1\end{bmatrix}
+\]
+
+经过 ReLU：
+
+\[
+\mathrm{ReLU}\left(\begin{bmatrix}0\\1\end{bmatrix}\right)
+=
+\begin{bmatrix}0\\1\end{bmatrix}
+\]
+
+再乘 \(W_2\)：
+
+\[
+F(\mathbf{x})=
+\begin{bmatrix}0.5&0\\0&0.5\end{bmatrix}
+\begin{bmatrix}0\\1\end{bmatrix}
+=
+\begin{bmatrix}0\\0.5\end{bmatrix}
+\]
+
+于是残差块输出：
+
+\[
+\mathbf{y}=\mathbf{x}+F(\mathbf{x})
+=
+\begin{bmatrix}1\\2\end{bmatrix}
++
+\begin{bmatrix}0\\0.5\end{bmatrix}
+=
+\begin{bmatrix}1\\2.5\end{bmatrix}
+\]
+
+这里 \(\mathbf{y}\) 的第一个元素直接保留了 \(x_1=1\)，第二个元素是 \(x_2=2\) 加上修正量 \(0.5\)。
+
+对 \(\mathbf{y}=\mathbf{x}+F(\mathbf{x})\) 求导：
+
+\[
+\frac{\partial \mathbf{y}}{\partial \mathbf{x}}
+=
+I+\frac{\partial F}{\partial \mathbf{x}}
+\]
+
+在这个例子里，\(F_1=0.5\,\mathrm{ReLU}(x_1-1)\)，\(F_2=0.5\,\mathrm{ReLU}(x_2-1)\)。在 \(\mathbf{x}=[1,2]^T\) 附近：
+
+\[
+\frac{\partial F}{\partial \mathbf{x}}
+=
+\begin{bmatrix}
+0 & 0\\
+0 & 0.5
+\end{bmatrix}
+\]
+
+所以：
+
+\[
+\frac{\partial \mathbf{y}}{\partial \mathbf{x}}
+=
+\begin{bmatrix}
+1 & 0\\
+0 & 1
+\end{bmatrix}
++
+\begin{bmatrix}
+0 & 0\\
+0 & 0.5
+\end{bmatrix}
+=
+\begin{bmatrix}
+1 & 0\\
+0 & 1.5
+\end{bmatrix}
+\]
+
+梯度里始终有单位矩阵 \(I\) 这一项。即使 \(F\) 的某一路梯度很小甚至为 0，\(\mathbf{x}\) 仍有一条直接通路把梯度传回去。
+
+6.初始化和方差传播
+
+**有一个最基本的概念，我们需要让各层前向方差大致稳定，让输入方差和输出方差接近**
+
+神经网络刚开始训练时，权重该初始化到多大。 权重的尺度会影响数据每经过一层后波动有多大。层数一多，每层的一点放大或缩小都可能累积起来，从简单直觉上想一想，输入项多了，每项的权重就要初始化的小一点，把权重的方差设在 \(1/n\) 的量级，就能抵消求和带来的那个 \(n\)，让输出方差和输入方差接近。
+
+**方差传播要看的事：数据通过一层后，波动有没有被明显放大或缩小**。Xavier 和 Kaiming 初始化都在控制这个尺度，让信号在多层网络里传得更稳定
+
+7.LayerNorm
+
+怎么把一个 token 的隐藏特征调整到合适的尺度，这个操作叫 LayerNorm（层归一化）。它用这组特征自己的均值把数据移到 `0` 附近，再用标准差控制波动大小，首先要理解层归一化的操作
+
+假设一个 token 的隐藏向量是 `[2, 6]`。LayerNorm 先做两步：
+
+1. **减去均值**。均值是 `4`，减完得到 `[-2, 2]`。
+2. **按标准差缩放**。方差是 \(((-2)^2+2^2)/2=4\)，所以标准差是 `2`，除完约得到 `[-1, 1]`。
+
+这里的方差除以 `2`，因为当前有 **2 个特征**。这正是你在 4.8 问过的 LayerNorm 用 \(n\) 作分母的情况。
+
+完整公式还包括两个可学习参数：
+
+\[ y_i=\gamma_i\frac{x_i-\mu}{\sqrt{\sigma^2+\epsilon}}+\beta_i. \]
+
+\(\epsilon\) 是一个很小的数，避免方差为 `0` 时除以 `0`。\(\gamma_i\) 和 \(\beta_i\) 分别让模型学习每个特征需要的缩放和平移。
+
+**##目的：**
+
+**LayerNorm 的主要作用是，让下一层收到的输入尺度更稳定。** 这样，上一层输出的特征即使整体偏大、偏小，下一层也更容易在相近的数值范围里处理它们。
+
+比如两个 token 的隐藏特征分别是 `[2, 4, 6]` 和 `[100, 110, 120]`。它们的整体大小差很多，但**相对各自均值的模式一样**：第一个偏低，第二个居中，第三个偏高。经过 LayerNorm 的标准化步骤以后，两组都约为 `[-1.22, 0, 1.22]`。这样，下一层可以在相近的尺度下处理这个特征模式。
+
+**这对训练也有用。** 回想之前讲的线性层的反向传播，线性层的权重梯度是 \(X^\top G\)。在传回来的梯度 \(G\) 相同的情况下，输入 \(X\) 整体放大十倍，权重梯度也会放大十倍。让输入尺度更稳定，就能减少这类由输入幅度变化带来的梯度波动。
+
+**所以，初始化和方差传播讲的是，初始化控制的是训练刚开始时的尺度，LayerNorm 则在每次前向时，根据当前 token 的特征重新调整尺度。**
+
+8.RMSNorm
+
+
+
+9.梯度裁剪
+
+
+
 #### 3.8数值计算和混合精度
 
 #### 3.9综合算例
