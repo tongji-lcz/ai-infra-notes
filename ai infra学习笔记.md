@@ -3194,7 +3194,200 @@ E[0] = [0, 1]    # 狗
 
 然后贪心算法查表得到4这个索引在此表中对应的是cat
 
+一个重要的工程优化：**Weight Tying（权重共享）**。一些模型（如 GPT-2）让 LM Head 的权重直接复用 Token Embedding 的权重矩阵（转置后使用），即 Wlm=Wemb⊤*W**l**m*=*W**e**mb*⊤。以 LLaMA-2-7B 的规模计算，这能减少 131M 参数（不过 LLaMA-2 本身并没有共享，两者是独立权重），而且从语义上也合理——“把向量映射回 token”和”把 token 映射为向量”应该是互逆操作。
+
+
+
 #### ②transformer总体概述
 
+1.传统的transform之中有三种不同的注意力机制
+
+| 注意力类型                    | 所在位置   | Q 来自     | K、V 来自    | 作用                                          |
+| :---------------------------- | :--------- | :--------- | :----------- | :-------------------------------------------- |
+| Encoder Self-Attention        | Encoder 层 | 输入序列   | 输入序列     | 输入 token 之间互相交换信息                   |
+| Masked Decoder Self-Attention | Decoder 层 | 已生成序列 | 已生成序列   | 已生成的 token 之间互相交换信息（不能看未来） |
+| Cross-Attention               | Decoder 层 | 已生成序列 | Encoder 输出 | 生成过程中”回头查看”输入序列                  |
 
 
+
+
+
+2.注意区分RoPE和原始transformer的位置编码
+
+原始 Transformer 使用的公式为：
+
+\[ PE(pos,2i)= \sin\left(\frac{pos}{10000^{2i/d_{model}}}\right) \]
+
+\[ PE(pos,2i+1)= \cos\left(\frac{pos}{10000^{2i/d_{model}}}\right) \]
+
+其中：
+
+- \(pos\) 表示 token 的位置，从 0 开始。
+- \(i\) 表示第几对特征维度，从 0 开始。
+- \(d_{model}\) 表示隐藏维度。
+- 偶数下标的特征使用 sin。
+- 奇数下标的特征使用 cos。
+
+我们现在的隐藏维度为 2，因此只有一对特征维度，即 \(i=0\)。
+
+公式可以简化为：
+
+\[ PE(pos)=[\sin(pos),\cos(pos)] \]
+
+分别计算三个位置的编码。
+
+| 位置 | 计算过程           | 位置向量            |
+| ---- | ------------------ | ------------------- |
+| 0    | `[sin(0), cos(0)]` | `[0, 1]`            |
+| 1    | `[sin(1), cos(1)]` | `[0.8415, 0.5403]`  |
+| 2    | `[sin(2), cos(2)]` | `[0.9093, -0.4161]` |
+
+于是我们得到了位置编码矩阵。
+
+\[ PE= \begin{bmatrix} 0&1\\ 0.8415&0.5403\\ 0.9093&-0.4161 \end{bmatrix} \]
+
+注意，这个矩阵只和位置、隐藏维度有关，与具体输入的是「猫」还是「狗」无关。
+
+
+
+
+
+3.Encoder Self-Attention
+
+Encoder 中的 Self-Attention 是**双向的（Bidirectional）**——每个 token 可以关注序列中所有其他 token，包括它前面和后面的。
+
+```
+     t0  t1  t2  t3  t4
+t0 [  1   1   1   1   1 ]
+t1 [  1   1   1   1   1 ]
+t2 [  1   1   1   1   1 ]
+t3 [  1   1   1   1   1 ]
+t4 [  1   1   1   1   1 ]
+
+```
+
+原始论文使用 6 层 Encoder 堆叠。关键设计是：**每层的输入和输出维度完全相同**。这使得各层可以像乐高积木一样自由堆叠——你可以用 6 层、12 层甚至 100 层，只要显存放得下。
+
+直觉上理解多层堆叠的意义：每一层做一次”信息混合与加工”。浅层可能学到词法和句法关系（哪些词是搭配的、哪些词修饰哪些词），深层可能学到更抽象的语义关系（指代消解、隐含关系推理）。层数越多，模型捕捉复杂关系的能力越强，但计算成本也线性增长。
+
+
+
+
+
+4.Decoder Block
+
+![image-20261215193437496](./assets/image-20261215193437496.png)
+
+这里主要介绍一下之前没学过的cross-attention——**连接encoder和decoder的桥梁**
+
+![image-20261215193643653](./assets/image-20261215193643653.png)
+
+
+
+
+
+5.主要流程
+
+```
+用户输入: "什么是注意力机制"
+
+Step 1: Tokenizer 分词
+────────────────────
+"什么是注意力机制" → [1234, 567, 89, 2345, 678]  (5 个 token ID)
+
+Step 2: Token Embedding
+────────────────────
+[1234, 567, 89, 2345, 678]
+    │
+    ▼
+W_embed: (vocab_size, d_model)   查表得到每个 token 的向量
+    │
+    ▼
+X: (5, d_model)                  5 个 d_model 维向量
+
+Step 3: L 层 Decoder Block
+────────────────────
+┌─ Block 1 ─────────────────────────────────────────────┐
+│                                                       │
+│  x_norm = RMSNorm(X)                                  │
+│  attn_out = MaskedSelfAttention(x_norm)  ← 含 RoPE    │
+│  H = X + attn_out                        ← 残差连接    │
+│                                                       │
+│  h_norm = RMSNorm(H)                                  │
+│  ffn_out = SwiGLU_FFN(h_norm)                         │
+│  X = H + ffn_out                         ← 残差连接    │
+│                                                       │
+└───────────────────────────────────────────────────────┘
+    │                          维度始终保持 (5, d_model)
+    ▼
+┌─ Block 2 ─────────── ... ───────── Block L ────────────┐
+│                                                        │
+│  完全相同的结构，重复 L 次                                 │
+│                                                        │
+└────────────────────────────────────────────────────────┘
+    │
+    ▼
+X_final: (5, d_model)
+
+Step 4: Final LayerNorm
+────────────────────
+X_norm = RMSNorm(X_final)        (5, d_model)
+
+Step 5: LM Head（语言模型头）
+────────────────────
+logits = X_norm @ W_lm_head      (5, d_model) × (d_model, vocab_size)
+                                 = (5, vocab_size)
+
+Step 6: 取最后一个位置，Softmax → 采样
+────────────────────
+logits[-1]: (vocab_size,)         最后一个 token 位置的输出
+    │
+    ▼
+probabilities = Softmax(logits[-1])
+    │
+    ▼
+next_token = Sample(probabilities)  → 比如采样到"注"
+
+Step 7: 自回归循环
+────────────────────
+将新 token 拼接到输入末尾，重复 Step 2-6
+"什么是注意力机制" + "注" → "什么是注意力机制注"
+继续生成... "意" → "力" → "机" → "制" → "是" → ...
+
+```
+
+**注意：RMSNorm同样会有参数的占用！**
+
+还记得我们之前学习的均方根归一化公式吗？
+
+\[ \boxed{ RMSNorm(x)= \underbrace{\frac{x}{\sqrt{\frac{1}{d}\sum_{i=1}^{d}x_i^2+\epsilon}}}_{均方根归一化} \odot \underbrace{\gamma}_{可训练参数} } \]
+
+其中：
+
+- \(x\) 表示输入向量。
+- \(d\) 表示隐藏维度。
+- \(\epsilon\) 是防止除零的固定小常数。
+- \(\gamma\) 是一个可训练的缩放向量。
+- \(\odot\) 表示逐元素相乘。
+
+你刚才理解的是公式的前半部分，忽略了后面的 \(\gamma\)。
+
+
+
+
+
+6.为什么decoder-only对工程来说最友好呢
+
+除了模型效果之外，Decoder-only 成为大模型主流还有深刻的工程原因：
+
+**架构统一性**。整个模型只有一种 Block 结构反复堆叠，这意味着：
+
+- CUDA kernel 只需要优化一套（同样的 Attention kernel、同样的 FFN kernel 复用 L 次）
+- 并行策略只需要设计一次（不需要 Encoder/Decoder 分别调度）
+- 性能分析和瓶颈定位更简单（任意一层的特性代表所有层）
+
+**KV Cache 管理简单**。只有一套 KV Cache 需要管理，PagedAttention 等优化技术可以直接应用，不需要处理 Encoder 输出的缓存和 Decoder KV Cache 的两套数据。
+
+**Scaling 路径清晰**。想要更大的模型？增加层数、增加宽度、增加头数——三个旋钮，效果可预测。不需要纠结 Encoder 和 Decoder 的比例分配。
+
+**训练数据利用率高**。“预测下一个 token” 的训练目标意味着每个 token 都产生一个训练信号（loss），数据利用率接近 100%。而 Encoder-Decoder 的训练信号只在 Decoder 部分产生，Encoder 的梯度全靠 Decoder 的 loss 回传。
