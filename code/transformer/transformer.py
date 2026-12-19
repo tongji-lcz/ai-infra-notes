@@ -63,7 +63,7 @@ def get_enc_dec_mask(
 
 class MultiHeadAttention(nn.Module):
     # 初始化模型参数
-    def __int__(self, d_k, d_v, d_model, num_heads, p=0.):
+    def __init__(self, d_k, d_v, d_model, num_heads, p=0.):
         # p表示参数的默认值，如果创建对象时没有指定 p，那么默认不使用 Dropout
         """
         Args:
@@ -123,8 +123,8 @@ class MultiHeadAttention(nn.Module):
         # 现在：(batch, 头数量, token数, 每头维度)
         # 交换维度的原因是，因为后面要让每个头独立执行矩阵乘法，torch.matmul() 可以对最后两个维度执行矩阵乘法，同时将前面的维度作为批量维度处理。
         Q = self.W_Q(Q).view(N, -1, num_heads, d_k).transpose(1, 2)
-        K = self.W_Q(Q).view(N, -1, num_heads, d_k).transpose(1, 2)
-        V = self.W_Q(Q).view(N, -1, num_heads, d_v).transpose(1, 2)
+        K = self.W_K(K).view(N, -1, num_heads, d_k).transpose(1, 2)
+        V = self.W_V(V).view(N, -1, num_heads, d_v).transpose(1, 2)
 
 
         # Step 2: 广播 Mask 到 head 维度
@@ -132,7 +132,7 @@ class MultiHeadAttention(nn.Module):
             # assert 是 Python 中的断言, true表示正常执行
             # unsqueeze(1) 表示在下标为 1 的位置增加一个长度为 1 的维度
             # 括号中的四个数字表示各个维度分别重复多少次。
-            assert attn_mask == (N, q_len, k_len)
+            assert attn_mask.shape == (N, q_len, k_len)
             attn_mask = attn_mask.unsqueeze(1).repeat(1, num_heads, 1, 1).bool()
 
 
