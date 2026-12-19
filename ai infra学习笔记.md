@@ -3391,3 +3391,4 @@ Step 7: 自回归循环
 **Scaling 路径清晰**。想要更大的模型？增加层数、增加宽度、增加头数——三个旋钮，效果可预测。不需要纠结 Encoder 和 Decoder 的比例分配。
 
 **训练数据利用率高**。“预测下一个 token” 的训练目标意味着每个 token 都产生一个训练信号（loss），数据利用率接近 100%。而 Encoder-Decoder 的训练信号只在 Decoder 部分产生，Encoder 的梯度全靠 Decoder 的 loss 回传。
+
