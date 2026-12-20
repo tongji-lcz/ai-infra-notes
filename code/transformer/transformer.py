@@ -61,6 +61,7 @@ def get_enc_dec_mask(
         attn_mask[i, :, feat_lens[i]:] = 1
     return attn_mask.to(torch.bool)
 
+
 class MultiHeadAttention(nn.Module):
     # 初始化模型参数
     def __init__(self, d_k, d_v, d_model, num_heads, p=0.):
@@ -141,6 +142,7 @@ class MultiHeadAttention(nn.Module):
         scores = torch.matmul(Q, K.transpose(-1, -2) / np.sqrt(d_k))
         if attn_mask is not None:
             scores.masked_fill_(attn_mask, -1e4)
+        # dim= -1表示沿着最后一个维度计算softmax
         attns = torch.softmax(scores, dim= -1)
         attns = self.dropout(attns)
 
@@ -151,3 +153,111 @@ class MultiHeadAttention(nn.Module):
         output = self.W_out(output)
         return output
 
+
+def pos_sinusoid_embedding(seq_len: int, d_model: int) ->torch.Tensor:
+    """生成正弦/余弦位置编码矩阵（不可学习，冻结权重）。
+    Returns: (seq_len, d_model)
+    """
+    embeddings = torch.zeros((seq_len, d_model))
+    # arrange函数的功能是生成一个等间隔的数值序列，默认步长是1，左闭右开
+    # //表示整除运算符，结果向下取整，这里是因为i表示的是维度的索引，所以要去整除2这样就回到了公式中i的定义
+    # np.power(m, n)算幂的，第一个参数表示底数，第二个表示指数
+    # 注意这里arrange是从上往下算的（所有行的第1个维度），而且返回值是一个向量
+    for i in range(d_model):
+        f = torch.sin if i % 2 == 0 else torch.cos
+        embeddings[:,i] = f (
+            torch.arange(0, seq_len) / np.power(1e4, 2 * (i // 2) / d_model)
+        )
+
+    return embeddings.float()
+
+
+class PoswiseFFN(nn.Module):
+
+    # 复习 继承的是PyTorch中nn.Module是神经网络模块的基类
+    def __init__(self, d_model: int, d_ff: int, p: float = 0.):
+        """d_ff 通常为 4 * d_model（如 d_model=512 时 d_ff=2048）"""
+        super(PoswiseFFN, self).__init__()
+        # 下面这一行代码会创建两组可学习参数
+        # nn.Linear 在创建时就会自动初始化权重和偏置，网站这里直接使用了 PyTorch 默认的初始化方式
+        self.fc1 = nn.Linear(d_model, d_ff)
+        self.fc2 = nn.Linear(d_ff, d_model)
+        # inplace 表示是否在原有张量上直接修改数据
+        self.relu = nn.ReLU(inplace=True)
+        self.dropout = nn.Dropout(p=p)
+
+    def forward(self, X):
+        # X: (N, seq_len, d_model)
+        out = self.fc1(X)
+        out = self.relu(out)
+        out = self.fc2(out)
+        return self.dropout(out)
+
+
+class EncoderLayer(nn.Module):
+    def __init__(self, dim: int, n: int, dff: int, dropout_posffn: float, dropout_attn: float):
+        assert dim % n ==0
+        super(EncoderLayer, self).__init__()
+        hdim = dim // n
+
+        self.norm1 = nn.LayerNorm(dim)
+        self.norm2 = nn.LayerNorm(dim)
+        self.multi_head_attn = MultiHeadAttention(hdim, hdim, dim, n, dropout_attn)
+        self.poswise_ffn = PoswiseFFN(dim, dff, p = dropout_posffn)
+
+    def forward(self, enc_in, attn_mask):
+        # Self-Attention：Q=K=V=enc_in（对应第 3.3 节双向注意力）
+        # 这里同一个变量连续传入了三次，这正是 Self-Attention 的特点，Q、K、V 的输入来源相同
+        # 只是把名字叫成Q K V了，实际上就是X
+        # 我们之前一直说 Q、K、V 是通过输入乘以权重矩阵得到的，为什么这里函数一开始就传入了 Q、K、V
+        # 因为网站为了方便命名，直接将三份投影前的输入也命名为了 Q、K、V。
+        # 它们在函数入口处还没有经过这个 Attention 模块的线性投影。
+
+        residual = enc_in
+        context = self.multi_head_attn(enc_in, enc_in, enc_in, attn_mask)
+        out = self.norm1(residual + context)
+
+        residual = out
+        out = self.poswise_ffn(out)
+        out = self.norm2(residual + out)
+        return out
+
+
+class Encoder(nn.Module):
+    def __init__(self, dropout_emb, dropout_posffn, dropout_attn,
+                 num_layers, enc_dim, num_heads, dff, tgt_len):
+        super(Encoder, self).__init__()
+        self.tgt_len = tgt_len
+        # 固定的正弦位置编码（freeze=True 不参与梯度更新）
+        # 将提前生成的位置编码矩阵转换成一个 PyTorch Embedding 模块,freeze=True 表示这个权重矩阵不参与训练更新
+        # 只需要传入位置索引，就可以查找对应的位置编码
+        # PE = self.pos_emb(positions) positions = torch.tensor([0, 1, 2])
+        # 千万注意这里是按照行来去匹配的，0 1 2 分别指的是位置 0 1 2的token在位置编码矩阵中的行
+        self.pos_emb = nn.Embedding.from_pretrained(
+            pos_sinusoid_embedding(tgt_len, enc_dim), freeze=True
+        )
+        # dropout_emb	输入向量与位置编码相加之后
+        self.emb_dropout = nn.Dropout(dropout_emb)
+
+        # 列表推导式 + 模块管理机制
+        # 这里的核心问题是为什么[]已经是列表推导式了，我们还需要nn.ModuleList
+        # 因为 PyTorch 需要知道当前神经网络中到底包含哪些子模块
+        # 使用 nn.ModuleList，就可以让 PyTorch 正确注册和管理每一个子模块
+        self.layers = nn.ModuleList(
+            [
+                EncoderLayer(enc_dim, num_heads, dff, dropout_posffn, dropout_attn)
+                for _ in range(num_layers)
+                # _ 是一个普通的 Python 变量名，如果我们只需要循环六次，并不关心当前循环是第几次，就可以使用 _
+            ]
+        )
+
+    def forward(self, X, X_lens, mask=None):
+        # X: (batch, seq_len, d_model)
+        seq_len = X.size(1)
+        out = X + self.pos_emb(torch.arange(seq_len, device=X.device))
+        out = self.emb_dropout(out)
+        # 为什么我们每一层都使用相同的mask呢
+        # 因为虽然每层输出的特征数值发生了变化，但是 token 的位置和有效长度没有变化
+        for layer in self.layers:
+            out = layer(out, mask)
+        return out
