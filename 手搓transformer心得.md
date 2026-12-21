@@ -11,18 +11,18 @@
     - [2.2 `nn.Linear` 本身也继承了 `nn.Module`](#sec-2-2)
     - [2.3 `W_Q` 和 `W_Q.weight` 有什么区别？](#sec-2-3)
     - [2.4 整个 MultiHeadAttention 对象的内部结构](#sec-2-4)
-- **[3. 计算流程示意图](#sec-3)**
-- **[4. 理解一下 `masked_fill_`，这是张量对象自带的方法](#sec-4)**
+- **[3. 多头注意力的计算流程图](#sec-3)**
+- **[4. 张量的 `masked_fill_()` 方法](#sec-4)**
     - [4.1 举个简单的例子](#sec-4-1)
     - [4.2 为什么有一个下划线？](#sec-4-2)
     - [4.3 回顾一下这一节不同函数的归属](#sec-4-3)
-- **[5. `stride`，内存连续性和 `contiguous()` 函数](#sec-5)**
-    - [5.1 回顾什么是 `stride`](#sec-5-1)
+- **[5. `stride()`、内存连续性和 `contiguous()`](#sec-5)**
+    - [5.1 回顾 `stride()` 的含义](#sec-5-1)
     - [5.2 为什么转置之后内存就不连续了？](#sec-5-2)
     - [5.3 `contiguous()` 做了什么？](#sec-5-3)
     - [5.4 回到多头注意力，为什么这里需要 `contiguous()`？](#sec-5-4)
     - [5.5 如果不执行 `contiguous()` 会怎样？](#sec-5-5)
-- **[6. 理解一下 `view`，`reshape` 和 `contiguous`](#sec-6)**
+- **[6. 理解 `view()`、`reshape()` 和 `contiguous()`](#sec-6)**
     - [6.1 为什么 `view` 和 `reshape` 都可以拆分和合并多头？](#sec-6-1)
     - [6.2 为什么 `contiguous()` 会产生 512 MiB 的数据读写量？](#sec-6-2)
 - **[7. 位置编码](#sec-7)**
@@ -33,20 +33,32 @@
 - **[8. 前馈神经网络 FFN](#sec-8)**
     - [8.1 复习前馈网络 FFN](#sec-8-1)
     - [8.2 完整的 FFN 计算实例](#sec-8-2)
-    - [8.3 逐行讲解 9.4 小节的代码](#sec-8-3)
+    - [8.3 逐行讲解 `PoswiseFFN` 的代码](#sec-8-3)
     - [8.4 为什么 FFN 可以同时处理所有 token？](#sec-8-4)
-    - [8.5 「9.4 小节总结」](#sec-8-5)
+    - [8.5 FFN 小结与各层输出形状](#sec-8-5)
 - **[9. EncoderLayer 和 Encoder](#sec-9)**
     - [9.1 EncoderLayer 和 Encoder 的区别](#sec-9-1)
     - [9.2 举一个完整的 Encoder 计算实例](#sec-9-2)
     - [9.3 逐行讲解 EncoderLayer 的代码](#sec-9-3)
     - [9.4 逐行讲解完整 Encoder 的代码](#sec-9-4)
     - [9.5 一个完整 Encoder 究竟有多少参数？](#sec-9-5)
-    - [9.6 「9.5 小节总结」](#sec-9-6)
+    - [9.6 Encoder 小结与数据流示意图](#sec-9-6)
 - **[10. 偏置向量的广播与参数量计算](#sec-10)**
     - [10.1 一个偏置向量如何加到两个 token 上？](#sec-10-1)
     - [10.2 `nn.Linear` 的参数量怎么算？](#sec-10-2)
     - [10.3 多头注意力和 FFN 中的偏置](#sec-10-3)
+- **[11. DecoderLayer 和 Decoder](#sec-11)**
+    - [11.1 复习 DecoderLayer 和 Decoder](#sec-11-1)
+    - [11.2 用翻译实例理解 Decoder](#sec-11-2)
+    - [11.3 逐行讲解 DecoderLayer 的代码](#sec-11-3)
+    - [11.4 逐行讲解完整 Decoder 的代码](#sec-11-4)
+    - [11.5 三种注意力机制的对比](#sec-11-5)
+- **[12. Transformer 的组装与前向验证](#sec-12)**
+    - [12.1 组装完整的 Transformer](#sec-12-1)
+    - [12.2 Transformer 的前向传播](#sec-12-2)
+    - [12.3 前向验证](#sec-12-3)
+    - [12.4 如何理解最终输出的 `(16, 50, 26)`？](#sec-12-4)
+    - [12.5 实际运行验证结果](#sec-12-5)
 
 <a id="sec-1"></a>
 
@@ -60,7 +72,7 @@
 
 假设我们定义一个类。
 
-```
+```python
 class Student:
 
     def __init__(self, name):
@@ -72,7 +84,7 @@ class Student:
 
 然后创建一个对象：
 
-```
+```python
 student = Student("小明")
 ```
 
@@ -83,25 +95,25 @@ student = Student("小明")
 
 我们可以调用它的方法：
 
-```
+```python
 student.study()
 ```
 
 输出：
 
-```
+```text
 小明 正在学习
 ```
 
 但是如果我们直接写：
 
-```
+```python
 student()
 ```
 
 就会报错。
 
-```
+```text
 TypeError: 'Student' object is not callable
 ```
 
@@ -113,7 +125,7 @@ TypeError: 'Student' object is not callable
 
 我们给刚才的类增加一个方法。
 
-```
+```python
 class Student:
 
     def __init__(self, name):
@@ -128,7 +140,7 @@ class Student:
 
 现在再执行：
 
-```
+```python
 student = Student("小明")
 
 student()
@@ -136,13 +148,13 @@ student()
 
 就会输出：
 
-```
+```text
 小明 正在学习
 ```
 
 这是因为 Python 在执行：
 
-```
+```python
 student()
 ```
 
@@ -156,7 +168,7 @@ student()
 
 还记得我们的类定义吗？
 
-```
+```python
 class MultiHeadAttention(nn.Module):
 ```
 
@@ -166,7 +178,7 @@ class MultiHeadAttention(nn.Module):
 
 为了方便理解，可以将它的核心逻辑简化成：
 
-```
+```python
 class Module:
 
     def __call__(self, *args, **kwargs):
@@ -177,7 +189,7 @@ class Module:
 
 现在我们创建对象：
 
-```
+```python
 attention = MultiHeadAttention(
     d_k=2,
     d_v=2,
@@ -188,13 +200,13 @@ attention = MultiHeadAttention(
 
 然后调用：
 
-```
+```python
 output = attention(Q, K, V, attn_mask)
 ```
 
 整个流程就是：
 
-```
+```text
 attention(Q, K, V, attn_mask)
               ↓
     继承自 nn.Module 的 __call__
@@ -210,7 +222,7 @@ attention(Q, K, V, attn_mask)
 
 实际开发中推荐使用：
 
-```
+```python
 output = attention(Q, K, V, attn_mask)
 ```
 
@@ -224,7 +236,7 @@ output = attention(Q, K, V, attn_mask)
 
 我们回顾一下初始化代码。
 
-```
+```python
 self.W_Q = nn.Linear(4, 4)
 ```
 
@@ -236,7 +248,7 @@ self.W_Q = nn.Linear(4, 4)
 
 我们用一个简单的 Python 例子理解。
 
-```
+```python
 class Engine:
 
     def start(self):
@@ -254,7 +266,7 @@ class Car:
 
 执行：
 
-```
+```python
 car = Car()
 
 car.run()
@@ -262,13 +274,13 @@ car.run()
 
 输出：
 
-```
+```text
 发动机启动
 ```
 
 这里的：
 
-```
+```python
 self.engine = Engine()
 ```
 
@@ -276,7 +288,7 @@ self.engine = Engine()
 
 同理：
 
-```
+```python
 self.W_Q = nn.Linear(4, 4)
 ```
 
@@ -288,7 +300,7 @@ self.W_Q = nn.Linear(4, 4)
 
 简化后的原理如下。
 
-```
+```python
 class Linear(nn.Module):
 
     def __init__(self, in_features, out_features):
@@ -303,13 +315,13 @@ class Linear(nn.Module):
 
 因此 `nn.Linear` 同样继承了 `__call__()`，也可以像函数一样直接调用。
 
-```
+```python
 self.W_Q(Q)
 ```
 
 整个执行过程为：
 
-```
+```text
 self.W_Q(Q)
      ↓
 nn.Module.__call__()
@@ -331,7 +343,7 @@ PyTorch 实际使用底层实现执行线性运算，上面展示的是等价数
 
 假设：
 
-```
+```python
 self.W_Q = nn.Linear(4, 4)
 ```
 
@@ -348,7 +360,7 @@ self.W_Q = nn.Linear(4, 4)
 
 你可以自己尝试：
 
-```
+```python
 layer = nn.Linear(4, 4)
 
 print(type(layer))
@@ -361,7 +373,7 @@ print(layer.bias.shape)
 
 输出类似：
 
-```
+```text
 <class 'torch.nn.modules.linear.Linear'>
 <class 'torch.nn.parameter.Parameter'>
 <class 'torch.nn.parameter.Parameter'>
@@ -376,7 +388,7 @@ torch.Size([4])
 
 ### 2.4 整个 MultiHeadAttention 对象的内部结构
 
-```
+```text
 attention（MultiHeadAttention 对象）
 │
 ├── self.d_model = 4
@@ -407,9 +419,9 @@ attention（MultiHeadAttention 对象）
 
 <a id="sec-3"></a>
 
-## 3. 计算流程示意图
+## 3. 多头注意力的计算流程图
 
-```
+```text
 Q (2,4,4)        K (2,3,4)        V (2,3,4)
     ↓                ↓                ↓
    W_Q              W_K              W_V
@@ -461,31 +473,31 @@ Q (2,4,4)        K (2,3,4)        V (2,3,4)
 
 <a id="sec-4"></a>
 
-## 4. 理解一下 `masked_fill_`，这是张量对象自带的方法
+## 4. 张量的 `masked_fill_()` 方法
 
 `masked_fill_()` 是 **`torch.Tensor` 张量对象自带的方法**。
 
 我们看这行代码：
 
-```
+```python
 scores.masked_fill_(attn_mask, -1e4)
 ```
 
 谁在调用这个方法？
 
-```
+```python
 scores
 ```
 
 而 `scores` 是前面矩阵乘法产生的张量。
 
-```
+```python
 scores = torch.matmul(Q, K_T)
 ```
 
 因此：
 
-```
+```python
 type(scores)
 
 # torch.Tensor
@@ -495,7 +507,7 @@ type(scores)
 
 ### 4.1 举个简单的例子
 
-```
+```python
 scores = torch.tensor([
     [1., 2., 3.],
     [4., 5., 6.]
@@ -509,13 +521,13 @@ mask = torch.tensor([
 
 执行：
 
-```
+```python
 scores.masked_fill_(mask, -10000)
 ```
 
 结果：
 
-```
+```text
 tensor([
     [1., 2., -10000.],
     [4., -10000., -10000.]
@@ -528,7 +540,7 @@ tensor([
 
 PyTorch 中很多带有末尾下划线的方法表示原地操作（In-place Operation）。
 
-```
+```python
 scores.masked_fill_(mask, -10000)
 ```
 
@@ -536,7 +548,7 @@ scores.masked_fill_(mask, -10000)
 
 而：
 
-```
+```python
 new_scores = scores.masked_fill(mask, -10000)
 ```
 
@@ -564,17 +576,17 @@ new_scores = scores.masked_fill(mask, -10000)
 
 <a id="sec-5"></a>
 
-## 5. `stride`，内存连续性和 `contiguous()` 函数
+## 5. `stride()`、内存连续性和 `contiguous()`
 
 这个问题我们从最基础的 stride 开始重新讲一遍。
 
 <a id="sec-5-1"></a>
 
-### 5.1 回顾什么是 `stride`
+### 5.1 回顾 `stride()` 的含义
 
 假设我们创建一个张量：
 
-```
+```python
 A = torch.tensor([
     [1, 2, 3],
     [4, 5, 6]
@@ -583,7 +595,7 @@ A = torch.tensor([
 
 它的形状是：
 
-```
+```python
 A.shape
 
 # (2, 3)
@@ -591,7 +603,7 @@ A.shape
 
 虽然我们在数学上认为它是一个二维矩阵，但是它的元素在底层内存中是线性排列的。
 
-```
+```text
 内存偏移量    0    1    2    3    4    5
              ↓    ↓    ↓    ↓    ↓    ↓
 内存数据     [1]  [2]  [3]  [4]  [5]  [6]
@@ -599,7 +611,7 @@ A.shape
 
 现在查询：
 
-```
+```python
 A.stride()
 
 # (3, 1)
@@ -612,14 +624,14 @@ A.stride()
 
 例如：
 
-```
+```python
 A[0, 0]  # 1
 A[1, 0]  # 4
 ```
 
 从 1 到 4，在内存中移动了 3 个元素。
 
-```
+```python
 A[0, 0]  # 1
 A[0, 1]  # 2
 ```
@@ -650,13 +662,13 @@ $$
 
 执行：
 
-```
+```python
 B = A.transpose(0, 1)
 ```
 
 得到：
 
-```
+```text
 tensor([
     [1, 4],
     [2, 5],
@@ -666,14 +678,14 @@ tensor([
 
 此时：
 
-```
+```python
 B.shape     # (3, 2)
 B.stride()  # (1, 3)
 ```
 
 请注意，底层内存中的数据排列并没有改变。
 
-```
+```text
 内存偏移量    0    1    2    3    4    5
              ↓    ↓    ↓    ↓    ↓    ↓
 内存数据     [1]  [2]  [3]  [4]  [5]  [6]
@@ -681,7 +693,7 @@ B.stride()  # (1, 3)
 
 但是现在我们按 B 的逻辑顺序逐行读取。
 
-```
+```text
 第一行：1 → 4
 第二行：2 → 5
 第三行：3 → 6
@@ -689,19 +701,19 @@ B.stride()  # (1, 3)
 
 对应的内存访问顺序为：
 
-```
+```text
 0 → 3 → 1 → 4 → 2 → 5
 ```
 
 以前逐行读取 A 时，偏移量是：
 
-```
+```text
 0 → 1 → 2 → 3 → 4 → 5
 ```
 
 这就是之前我们说的，转置之后沿着一行读取元素，可能需要在内存中跳着读。
 
-```
+```python
 A.is_contiguous()  # True
 B.is_contiguous()  # False
 ```
@@ -716,7 +728,7 @@ B.is_contiguous()  # False
 
 现在执行：
 
-```
+```python
 C = B.contiguous()
 ```
 
@@ -724,19 +736,19 @@ PyTorch 发现 B 的内存布局不连续，就会创建一份新的连续数据
 
 原来的底层存储：
 
-```
+```text
 [1, 2, 3, 4, 5, 6]
 ```
 
 新的底层存储：
 
-```
+```text
 [1, 4, 2, 5, 3, 6]
 ```
 
 此时再看 C：
 
-```
+```text
 tensor([
     [1, 4],
     [2, 5],
@@ -766,7 +778,7 @@ tensor([
 
 我们现在终于可以解释网站中的这三步了。
 
-```
+```python
 output = output.transpose(1, 2)
 
 output = output.contiguous()
@@ -776,21 +788,21 @@ output = output.reshape(N, -1, d_v * num_heads)
 
 假设刚刚完成：
 
-```
+```python
 output = torch.matmul(attns, V)
 ```
 
 此时：
 
-```
+```text
 output.shape = (2, 2, 4, 2)
 ```
 
 我们暂时只观察第一个样本，并且用连续的数字模拟每一个特征值。
 
-#### 第一步，观察原始数据
+#### 5.4.1 观察原始数据
 
-```
+```text
               头0
 
 BOS          [0, 1]
@@ -809,7 +821,7 @@ dog          [14, 15]
 
 底层内存的排列顺序为：
 
-```
+```text
 头0的所有token                   头1的所有token
 ┌───────────────────┐           ┌───────────────────────┐
 [0,1,2,3,4,5,6,7,                8,9,10,11,12,13,14,15]
@@ -817,18 +829,18 @@ dog          [14, 15]
 
 当前：
 
-```
+```text
 shape  = (2, 2, 4, 2)
 stride = (16, 8, 2, 1)
 ```
 
-#### 第二步，执行 `transpose(1, 2)`
+#### 5.4.2 执行 `transpose(1, 2)`
 
 我们希望将同一个 token 的两个头合并。
 
 交换维度之后，逻辑上变成：
 
-```
+```text
              头0        头1
 
 BOS         [0,1]      [8,9]
@@ -839,35 +851,35 @@ dog         [6,7]      [14,15]
 
 此时：
 
-```
+```text
 shape  = (2, 4, 2, 2)
 stride = (16, 2, 8, 1)
 ```
 
 虽然逻辑上同一个 token 的两个头已经放在一起了，但是物理内存仍然是：
 
-```
+```text
 [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]
 ```
 
 假设现在要合并 BOS 的两个头，需要访问：
 
-```
+```text
 头0：[0, 1]  → 内存偏移量 0、1
 头1：[8, 9]  → 内存偏移量 8、9
 ```
 
 它们在内存中相隔了一段距离。
 
-#### 第三步，执行 `contiguous()`
+#### 5.4.3 执行 `contiguous()`
 
-```
+```python
 output = output.contiguous()
 ```
 
 这一步会重新排列数据。
 
-```
+```text
 原始内存：
 
 [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]
@@ -881,14 +893,14 @@ output = output.contiguous()
 
 现在同一个 token 对应的两个头，在物理内存中也连续了。
 
-```
+```text
 shape  = (2, 4, 2, 2)
 stride = (16, 4, 2, 1)
 ```
 
-#### 第四步，执行 `reshape()`
+#### 5.4.4 执行 `reshape()`
 
-```
+```python
 output = output.reshape(2, 4, 4)
 ```
 
@@ -896,7 +908,7 @@ output = output.reshape(2, 4, 4)
 
 得到：
 
-```
+```text
 [
     [0, 1, 8, 9],
     [2, 3, 10, 11],
@@ -915,7 +927,7 @@ output = output.reshape(2, 4, 4)
 
 假设：
 
-```
+```python
 output = output.transpose(1, 2)
 ```
 
@@ -923,13 +935,13 @@ output = output.transpose(1, 2)
 
 如果直接执行：
 
-```
+```python
 output = output.view(2, 4, 4)
 ```
 
 在我们这个例子中会报错。
 
-```
+```text
 RuntimeError: view size is not compatible
 with input tensor's size and stride
 ```
@@ -938,7 +950,7 @@ with input tensor's size and stride
 
 但是执行：
 
-```
+```python
 output = output.reshape(2, 4, 4)
 ```
 
@@ -948,7 +960,7 @@ output = output.reshape(2, 4, 4)
 
 因此对于网站中的这段代码，下面三种写法都能得到正确结果。
 
-```
+```python
 # 写法一
 output = output.transpose(1, 2).contiguous().view(2, 4, 4)
 
@@ -965,7 +977,7 @@ output = output.transpose(1, 2).reshape(2, 4, 4)
 
 <a id="sec-6"></a>
 
-## 6. 理解一下 `view`，`reshape` 和 `contiguous`
+## 6. 理解 `view()`、`reshape()` 和 `contiguous()`
 
 你对 `Q` 拆分多头的整个过程理解得完全正确。不过这里有两个容易混淆的概念，我们分别来看。
 
@@ -983,7 +995,7 @@ output = output.transpose(1, 2).reshape(2, 4, 4)
 
 回顾一下我们之前的代码。
 
-```
+```python
 Q = self.W_Q(Q).view(N, -1, num_heads, d_k).transpose(1, 2)
 ```
 
@@ -991,7 +1003,7 @@ Q = self.W_Q(Q).view(N, -1, num_heads, d_k).transpose(1, 2)
 
 我们可以把这行代码拆开来写。
 
-```
+```python
 Q = self.W_Q(Q)          # (2, 4, 4)
 
 Q = Q.view(2, 4, 2, 2)   # (2, 4, 2, 2)
@@ -1003,13 +1015,13 @@ Q = Q.transpose(1, 2)    # (2, 2, 4, 2)
 
 假设第一个 token 的向量为：
 
-```
+```text
 [1, 2, 3, 4]
 ```
 
 经过 `view()` 后：
 
-```
+```python
 [
     [1, 2],  # 第一个头
     [3, 4]   # 第二个头
@@ -1020,7 +1032,7 @@ Q = Q.transpose(1, 2)    # (2, 2, 4, 2)
 
 当然可以。
 
-```
+```python
 Q = self.W_Q(Q).reshape(N, -1, num_heads, d_k).transpose(1, 2)
 ```
 
@@ -1030,7 +1042,7 @@ Q = self.W_Q(Q).reshape(N, -1, num_heads, d_k).transpose(1, 2)
 
 经过 Attention 计算后，我们得到了：
 
-```
+```python
 output = torch.matmul(attns, V)
 ```
 
@@ -1038,7 +1050,7 @@ output = torch.matmul(attns, V)
 
 接下来需要将两个头的结果拼接起来。
 
-```
+```python
 output = output.transpose(1, 2)  # (2, 4, 2, 2)
 
 output = output.contiguous()     # (2, 4, 2, 2)
@@ -1048,7 +1060,7 @@ output = output.view(2, 4, 4)    # (2, 4, 4)
 
 假设第一个 token 的两个头计算结果分别为：
 
-```
+```python
 [
     [1, 2],  # 第一个头
     [3, 4]   # 第二个头
@@ -1057,19 +1069,19 @@ output = output.view(2, 4, 4)    # (2, 4, 4)
 
 经过 `view()` 后：
 
-```
+```text
 [1, 2, 3, 4]
 ```
 
 同样，这里也可以换成：
 
-```
+```python
 output = output.reshape(2, 4, 4)
 ```
 
 所以整个过程中，`view()` 和 `reshape()` 都可以完成下面的操作。
 
-```
+```text
              (2, 4, 4)
                  ↕
            view / reshape
@@ -1093,7 +1105,7 @@ output = output.reshape(2, 4, 4)
 
 所以之前提到的三种写法都成立。
 
-```
+```python
 # 写法一
 output = output.transpose(1, 2).contiguous().view(2, 4, 4)
 
@@ -1114,7 +1126,7 @@ output = output.transpose(1, 2).reshape(2, 4, 4)
 
 而下面这种写法会报错。
 
-```
+```python
 output = output.transpose(1, 2).view(2, 4, 4)
 ```
 
@@ -1137,13 +1149,13 @@ output = output.transpose(1, 2).view(2, 4, 4)
 
 假设经过 Attention 计算之后：
 
-```
+```text
 output.shape = (2, 2, 4, 2)
 ```
 
 为了方便观察，我们只看第一个样本。
 
-```
+```python
 [
     # 第一个头
     [
@@ -1165,15 +1177,15 @@ output.shape = (2, 2, 4, 2)
 
 假设此时内存连续，实际的存储顺序为：
 
-```
+```text
 内存位置  0  1  2  3  4  5  6  7  8  9  10 11 12 13 14 15
 存储数据  0  1  2  3  4  5  6  7  8  9  10 11 12 13 14 15
           └───── 第一个头 ─────┘  └────── 第二个头 ──────┘
 ```
 
-#### 6.2.2 执行 transpose()
+#### 6.2.2 执行 `transpose()`
 
-```
+```python
 output = output.transpose(1, 2)
 ```
 
@@ -1181,7 +1193,7 @@ output = output.transpose(1, 2)
 
 逻辑上，第一个样本现在长这样：
 
-```
+```python
 [
     [[0, 1], [8, 9]],      # token 0
     [[2, 3], [10, 11]],    # token 1
@@ -1192,14 +1204,14 @@ output = output.transpose(1, 2)
 
 但是，**此时底层内存中的数据一个都没有移动。**
 
-```
+```text
 实际存储顺序
 0  1  2  3  4  5  6  7  8  9  10 11 12 13 14 15
 ```
 
 假如现在要读取 token 0 的全部特征，就需要依次访问：
 
-```
+```text
 内存位置 0 → 1 → 8 → 9
 ```
 
@@ -1207,13 +1219,13 @@ output = output.transpose(1, 2)
 
 #### 6.2.3 执行 `contiguous()`
 
-```
+```python
 output = output.contiguous()
 ```
 
 为了让同一个 token 的所有特征在内存中连续存储，PyTorch 需要分配一块新的内存，并按照当前逻辑顺序复制数据。
 
-```
+```text
 旧内存（按照 head 排列）
 
 0  1  2  3  4  5  6  7  8  9  10 11 12 13 14 15
@@ -1239,13 +1251,13 @@ GPU 需要执行两个动作：
 
 此时再执行：
 
-```
+```python
 output = output.view(2, 4, 4)
 ```
 
 就可以直接完成多头合并，无需再次复制数据。
 
-#### 6.2.4  512 MiB 是怎么算出来的？
+#### 6.2.4 512 MiB 是怎么算出来的？
 
 回到之前举的大模型例子。
 
@@ -1261,7 +1273,7 @@ output = output.view(2, 4, 4)
 
 张量形状为：
 
-```
+```text
 (16, 32, 2048, 128)
 ```
 
@@ -1300,13 +1312,13 @@ $$
 
 假如我们能够让 Attention 算子在计算完成时，直接按照下面的布局写入显存：
 
-```
+```text
 (batch_size, seq_len, num_heads, d_v)
 ```
 
 那么后续就可以直接执行：
 
-```
+```python
 output = output.view(batch_size, seq_len, d_model)
 ```
 
@@ -1326,7 +1338,7 @@ output = output.view(batch_size, seq_len, d_model)
 
 回顾一下之前的初始化代码。
 
-```
+```python
 self.pos_emb = nn.Embedding.from_pretrained(
     pos_sinusoid_embedding(512, 512),
     freeze=True
@@ -1335,7 +1347,7 @@ self.pos_emb = nn.Embedding.from_pretrained(
 
 执行完这段代码之后，`self.pos_emb` 内部就已经存储了一个 `(512, 512)` 的位置编码矩阵。
 
-```
+```python
 self.pos_emb.weight.shape  # (512, 512)
 ```
 
@@ -1355,7 +1367,7 @@ self.pos_emb.weight.shape  # (512, 512)
 
 ### 7.2 传入 `tensor([0, 1, 2])` 时发生了什么？
 
-```
+```python
 positions = torch.tensor([0, 1, 2])
 
 PE = self.pos_emb(positions)
@@ -1363,7 +1375,7 @@ PE = self.pos_emb(positions)
 
 这里传入的张量中的每一个数字都代表一个**行索引**。
 
-```
+```text
 输入索引                  查表结果
 
    0  ───────→  [0.0000,  1.0000, 0.0000, 1.0000]
@@ -1375,7 +1387,7 @@ PE = self.pos_emb(positions)
 
 最终得到：
 
-```
+```text
 PE = tensor([
     [0.0000,  1.0000, 0.0000, 1.0000],
     [0.8415,  0.5403, 0.0100, 1.0000],
@@ -1385,14 +1397,14 @@ PE = tensor([
 
 所以形状变化为：
 
-```
+```python
 positions.shape  # (3,)
 PE.shape         # (3, 4)
 ```
 
 实际上，这里的操作可以等价理解为：
 
-```
+```python
 PE = self.pos_emb.weight[positions]
 ```
 
@@ -1404,7 +1416,7 @@ PE = self.pos_emb.weight[positions]
 
 由于原来的查找表中，每个位置都对应一个 512 维的向量。
 
-```
+```text
 tensor([0, 1, 2])
         ↓  ↓  ↓
         │  │  └──→ 512 个数字
@@ -1424,7 +1436,7 @@ tensor([0, 1, 2])
 
 假设：
 
-```
+```python
 embedding = nn.Embedding(10000, 512)
 ```
 
@@ -1469,7 +1481,7 @@ FFN 的全称是 Feed-Forward Network，前馈神经网络。
 
 先回顾一下原始 Transformer 中一个 Encoder Layer 的结构。
 
-```
+```text
 输入 X
    ↓
 Multi-Head Attention
@@ -1487,7 +1499,7 @@ FFN                       ← 我们现在学习的部分
 
 经过 Attention 之后，每个 token 都可以获取其他 token 的信息。
 
-```
+```text
 猫 ← 获取猫、追、狗的信息
 追 ← 获取猫、追、狗的信息
 狗 ← 获取猫、追、狗的信息
@@ -1506,7 +1518,7 @@ FFN                       ← 我们现在学习的部分
 
 假设经过 Attention 和第一次残差连接、LayerNorm 之后，得到三个 token 的向量。
 
-```
+```python
 [
     [0.1, 0.3, 0.5, 0.7],  # 猫
     [0.2, 0.4, 0.6, 0.8],  # 追
@@ -1516,7 +1528,7 @@ FFN                       ← 我们现在学习的部分
 
 FFN 会分别处理这三个向量。
 
-```
+```text
 猫的向量 ──→ FFN ──→ 新的猫向量
 
 追的向量 ──→ FFN ──→ 新的追向量
@@ -1563,7 +1575,7 @@ $$
 
 例如：
 
-```
+```text
 输入 = [-3, 2, -1, 5, 0]
 
 输出 = [0, 2, 0, 5, 0]
@@ -1581,7 +1593,7 @@ $$
 
 整个计算过程为：
 
-```
+```text
 输入向量
    ↓
 Linear 1       升维
@@ -1597,14 +1609,14 @@ Linear 2       降维
 
 假设使用原始 Transformer 的经典配置。
 
-```
+```python
 d_model = 512
 d_ff = 2048
 ```
 
 那么每个 token 的特征维度变化过程为：
 
-```
+```text
         512 维
            ↓
        Linear 1
@@ -1655,14 +1667,14 @@ $$
 
 例如：
 
-```
+```text
 X.shape       = (2, 3, 512)
 FFN(X).shape  = (2, 3, 512)
 ```
 
 这样才能直接执行：
 
-```
+```python
 Y = X + FFN(X)
 ```
 
@@ -1712,7 +1724,7 @@ $$
 
 为了方便手算，这次将隐藏维度设置得小一点。
 
-```
+```python
 batch_size = 1
 seq_len = 3
 d_model = 2
@@ -1732,7 +1744,7 @@ $$
 
 对应：
 
-```
+```python
 X = [
     [2, 1],  # 猫
     [1, 3],  # 追
@@ -1794,7 +1806,7 @@ $$
 
 因此得到：
 
-```
+```text
 猫 = [2, 1, 1, -1]
 ```
 
@@ -1811,7 +1823,7 @@ H_1=
 \end{bmatrix}
 $$
 
-```
+```python
 H1 = [
     [2, 1,  1, -1],  # 猫
     [1, 3, -2,  2],  # 追
@@ -1821,7 +1833,7 @@ H1 = [
 
 形状变化为：
 
-```
+```text
 (3, 2) × (2, 4) = (3, 4)
 ```
 
@@ -1837,7 +1849,7 @@ $$
 
 将所有负数变成 0。
 
-```
+```python
 # 激活之前
 [
     [2, 1,  1, -1],
@@ -1914,7 +1926,7 @@ $$
 
 得到：
 
-```
+```text
 猫 = [3, 1]
 ```
 
@@ -1999,11 +2011,11 @@ $$
 
 <a id="sec-8-3"></a>
 
-### 8.3 逐行讲解 9.4 小节的代码
+### 8.3 逐行讲解 `PoswiseFFN` 的代码
 
 现在我们回到 [网站 9.4 小节](https://caomaolufei.github.io/AIInfraGuide/guides/模块一-前置知识/transformer/32-transformer全貌及代码实现/#94-position-wise-ffn) 的实现。
 
-```
+```python
 class PoswiseFFN(nn.Module):
     def __init__(self, d_model: int, d_ff: int, p: float = 0.):
         super(PoswiseFFN, self).__init__()
@@ -2025,7 +2037,7 @@ class PoswiseFFN(nn.Module):
 
 #### 8.3.1 定义 FFN 类
 
-```
+```python
 class PoswiseFFN(nn.Module):
 ```
 
@@ -2041,7 +2053,7 @@ class PoswiseFFN(nn.Module):
 
 例如：
 
-```
+```python
 ffn = PoswiseFFN(512, 2048)
 
 ffn.parameters()
@@ -2052,7 +2064,7 @@ ffn.eval()
 
 #### 8.3.2 定义初始化函数
 
-```
+```python
 def __init__(self, d_model: int, d_ff: int, p: float = 0.):
 ```
 
@@ -2067,13 +2079,13 @@ def __init__(self, d_model: int, d_ff: int, p: float = 0.):
 
 其中：
 
-```
+```python
 p: float = 0.
 ```
 
 等价于：
 
-```
+```python
 p: float = 0.0
 ```
 
@@ -2081,7 +2093,7 @@ p: float = 0.0
 
 例如创建一个对象：
 
-```
+```python
 ffn = PoswiseFFN(
     d_model=512,
     d_ff=2048,
@@ -2091,7 +2103,7 @@ ffn = PoswiseFFN(
 
 #### 8.3.3 调用父类初始化函数
 
-```
+```python
 super(PoswiseFFN, self).__init__()
 ```
 
@@ -2101,13 +2113,13 @@ super(PoswiseFFN, self).__init__()
 
 也可以使用更加简洁的写法：
 
-```
+```python
 super().__init__()
 ```
 
 #### 8.3.4 创建第一个全连接层
 
-```
+```python
 self.fc1 = nn.Linear(d_model, d_ff)
 ```
 
@@ -2115,7 +2127,7 @@ self.fc1 = nn.Linear(d_model, d_ff)
 
 假设：
 
-```
+```python
 self.fc1 = nn.Linear(512, 2048)
 ```
 
@@ -2129,7 +2141,7 @@ $$
 
 这一行代码会创建两组可学习参数。
 
-```
+```python
 self.fc1.weight.shape  # (2048, 512)
 self.fc1.bias.shape    # (2048,)
 ```
@@ -2138,7 +2150,7 @@ self.fc1.bias.shape    # (2048,)
 
 我们刚才手算时使用的权重矩阵是：
 
-```
+```text
 W1.shape = (512, 2048)
 ```
 
@@ -2154,7 +2166,7 @@ PyTorch 按照 `(out_features, in_features)` 的形式存储权重，在计算�
 
 所以实际计算过程为：
 
-```
+```text
 X                 (3, 512)
 fc1.weight        (2048, 512)
 fc1.weight.T      (512, 2048)
@@ -2169,13 +2181,13 @@ fc1.weight.T      (512, 2048)
 
 #### 8.3.5 创建第二个全连接层
 
-```
+```python
 self.fc2 = nn.Linear(d_ff, d_model)
 ```
 
 假设：
 
-```
+```python
 self.fc2 = nn.Linear(2048, 512)
 ```
 
@@ -2189,7 +2201,7 @@ $$
 
 同样创建两组可学习参数。
 
-```
+```python
 self.fc2.weight.shape  # (512, 2048)
 self.fc2.bias.shape    # (512,)
 ```
@@ -2208,7 +2220,7 @@ self.fc2.bias.shape    # (512,)
 
 另外，你可能注意到这里没有像之前多头注意力一样手动执行：
 
-```
+```python
 nn.init.normal_(...)
 ```
 
@@ -2216,7 +2228,7 @@ nn.init.normal_(...)
 
 #### 8.3.6 创建 ReLU 激活函数
 
-```
+```python
 self.relu = nn.ReLU(inplace=True)
 ```
 
@@ -2224,7 +2236,7 @@ self.relu = nn.ReLU(inplace=True)
 
 例如：
 
-```
+```python
 relu = nn.ReLU()
 
 X = torch.tensor([-2., 3., -1., 5.])
@@ -2234,7 +2246,7 @@ Y = relu(X)
 
 得到：
 
-```
+```text
 tensor([0., 3., 0., 5.])
 ```
 
@@ -2246,7 +2258,7 @@ tensor([0., 3., 0., 5.])
 
 **当 inplace=False 时：**
 
-```
+```python
 X = torch.tensor([-2., 3., -1., 5.])
 
 relu = nn.ReLU(inplace=False)
@@ -2256,7 +2268,7 @@ Y = relu(X)
 
 计算之后：
 
-```
+```text
 X = [-2., 3., -1., 5.]
 Y = [ 0., 3.,  0., 5.]
 ```
@@ -2265,7 +2277,7 @@ Y = [ 0., 3.,  0., 5.]
 
 **当 inplace=True 时：**
 
-```
+```python
 X = torch.tensor([-2., 3., -1., 5.])
 
 relu = nn.ReLU(inplace=True)
@@ -2275,7 +2287,7 @@ Y = relu(X)
 
 计算之后：
 
-```
+```text
 X = [0., 3., 0., 5.]
 Y = [0., 3., 0., 5.]
 ```
@@ -2288,7 +2300,7 @@ Y = [0., 3., 0., 5.]
 
 #### 8.3.7 创建 Dropout 模块
 
-```
+```python
 self.dropout = nn.Dropout(p=p)
 ```
 
@@ -2298,19 +2310,19 @@ self.dropout = nn.Dropout(p=p)
 
 假设：
 
-```
+```python
 p = 0.5
 ```
 
 输入为：
 
-```
+```python
 X = [1., 2., 3., 4.]
 ```
 
 训练时可能得到：
 
-```
+```text
 Y = [2., 0., 6., 0.]
 ```
 
@@ -2324,7 +2336,7 @@ $$
 
 当模型进入推理模式时：
 
-```
+```python
 ffn.eval()
 ```
 
@@ -2340,13 +2352,13 @@ Dropout 就会直接返回输入值。
 
 #### 8.3.8 定义前向传播函数
 
-```
+```python
 def forward(self, X):
 ```
 
 假设创建 FFN 对象并调用它。
 
-```
+```python
 ffn = PoswiseFFN(512, 2048)
 
 Y = ffn(X)
@@ -2356,13 +2368,13 @@ Y = ffn(X)
 
 假设输入为：
 
-```
+```text
 X.shape = (2, 3, 512)
 ```
 
 表示：
 
-```
+```text
 2    → batch 中有两句话
 3    → 每句话有三个 token
 512  → 每个 token 有 512 个特征
@@ -2370,7 +2382,7 @@ X.shape = (2, 3, 512)
 
 #### 8.3.9 执行第一次线性变换
 
-```
+```python
 out = self.fc1(X)
 ```
 
@@ -2382,7 +2394,7 @@ $$
 
 形状变化：
 
-```
+```text
 (2, 3, 512)
      ↓
 Linear(512, 2048)
@@ -2394,7 +2406,7 @@ Linear(512, 2048)
 
 #### 8.3.10 执行 ReLU 激活函数
 
-```
+```python
 out = self.relu(out)
 ```
 
@@ -2402,7 +2414,7 @@ out = self.relu(out)
 
 形状保持不变。
 
-```
+```text
 (2, 3, 2048)
       ↓
     ReLU
@@ -2412,7 +2424,7 @@ out = self.relu(out)
 
 #### 8.3.11 执行第二次线性变换
 
-```
+```python
 out = self.fc2(out)
 ```
 
@@ -2424,7 +2436,7 @@ $$
 
 形状变化：
 
-```
+```text
 (2, 3, 2048)
       ↓
 Linear(2048, 512)
@@ -2436,7 +2448,7 @@ Linear(2048, 512)
 
 #### 8.3.12 执行 Dropout 并返回结果
 
-```
+```python
 return self.dropout(out)
 ```
 
@@ -2444,7 +2456,7 @@ return self.dropout(out)
 
 最终输出形状为：
 
-```
+```text
 (2, 3, 512)
 ```
 
@@ -2462,7 +2474,7 @@ return self.dropout(out)
 
 回顾一下我们的输入：
 
-```
+```text
 X.shape = (2, 3, 512)
 ```
 
@@ -2476,7 +2488,7 @@ $$
 
 我们可以从数学上将其理解为一个 `(6, 512)` 的二维矩阵。
 
-```
+```text
 第1句话 token0    ── 512个数字
 第1句话 token1    ── 512个数字
 第1句话 token2    ── 512个数字
@@ -2495,7 +2507,7 @@ $$
 
 再按照原来的 batch 和序列维度组织结果。
 
-```
+```text
 (2, 3, 512)
       ↓
    逻辑上展开
@@ -2515,7 +2527,7 @@ PyTorch 的 `nn.Linear` 已经支持这种多维输入，因此无需我们自�
 
 这也是为什么我们只需要写：
 
-```
+```python
 out = self.fc1(X)
 ```
 
@@ -2529,17 +2541,17 @@ out = self.fc1(X)
 
 <a id="sec-8-5"></a>
 
-### 8.5 「9.4 小节总结」
+### 8.5 FFN 小结与各层输出形状
 
 最后将整个 FFN 的代码与数学公式对应起来。
 
-| 代码                | 数学操作     | 输出形状       |
-| ------------------- | ------------ | -------------- |
-| 输入 X              | $X$          | `(2, 3, 512)`  |
-| `self.fc1(X)`       | $XW_1+b_1$   | `(2, 3, 2048)` |
-| `self.relu(out)`    | $ReLU(H)$    | `(2, 3, 2048)` |
-| `self.fc2(out)`     | $HW_2+b_2$   | `(2, 3, 512)`  |
-| `self.dropout(out)` | Dropout      | `(2, 3, 512)`  |
+| 代码                | 数学操作      | 输出形状       |
+| ------------------- | ------------- | -------------- |
+| 输入 X              | X             | `(2, 3, 512)`  |
+| `self.fc1(X)`       | H₁ = XW₁ + b₁ | `(2, 3, 2048)` |
+| `self.relu(out)`    | H₂ = ReLU(H₁) | `(2, 3, 2048)` |
+| `self.fc2(out)`     | Y = H₂W₂ + b₂ | `(2, 3, 512)`  |
+| `self.dropout(out)` | Dropout(Y)    | `(2, 3, 512)`  |
 
 我已经使用你的 WSL PyTorch 虚拟环境验证了上面的手算实例，输出结果完全一致，没有改动你的代码。
 
@@ -2589,7 +2601,7 @@ EncoderLayer 表示**单个编码器层**。
 
 在原始 Transformer 中，一个 EncoderLayer 主要由以下几个部分组成。
 
-```
+```text
                   输入 X
                     │
           ┌─────────┴─────────┐
@@ -2645,7 +2657,7 @@ Encoder 表示完整的编码器。
 
 原始 Transformer 的经典配置使用 6 个 EncoderLayer。
 
-```
+```text
 输入向量 X
     ↓
 加上正弦位置编码
@@ -2699,7 +2711,7 @@ $$
 
 继续使用之前的例子。
 
-```
+```text
 猫 追 狗
 ```
 
@@ -2731,7 +2743,7 @@ $$
 
 例如：
 
-```
+```text
 EncoderLayer 1
     W_Q1、W_K1、W_V1、W_out1
     W_FFN1、W_FFN2
@@ -2760,7 +2772,7 @@ EncoderLayer 2
 
 为了方便观察，我们设置下面这些参数。
 
-```
+```python
 batch_size = 2
 seq_len = 3
 d_model = 4
@@ -2781,7 +2793,7 @@ $$
 
 假设我们有两句话。
 
-```
+```text
 第一句话：猫 追 狗
 第二句话：狗 跑 PAD
 ```
@@ -2790,7 +2802,7 @@ $$
 
 假设已经得到了输入特征向量。
 
-```
+```python
 X = torch.tensor([
     [
         [0.1, 0.2, 0.3, 0.4],  # 猫
@@ -2807,13 +2819,13 @@ X = torch.tensor([
 
 形状为：
 
-```
+```text
 X.shape = (2, 3, 4)
 ```
 
 同时记录每句话的真实长度。
 
-```
+```python
 X_lens = torch.tensor([3, 2])
 ```
 
@@ -2821,7 +2833,7 @@ X_lens = torch.tensor([3, 2])
 
 调用我们之前 9.1 小节手写的函数。
 
-```
+```python
 mask = get_len_mask(
     b=2,
     max_len=3,
@@ -2832,7 +2844,7 @@ mask = get_len_mask(
 
 得到：
 
-```
+```text
 tensor([
     [
         [False, False, False],
@@ -2857,7 +2869,7 @@ tensor([
 
 调用 9.3 小节中的位置编码函数，得到：
 
-```
+```python
 PE = [
     [0.00000,  1.00000, 0.00000, 1.00000],
     [0.84147,  0.54030, 0.01000, 0.99995],
@@ -2867,13 +2879,13 @@ PE = [
 
 执行：
 
-```
+```python
 out = X + PE
 ```
 
 通过广播机制：
 
-```
+```text
 X.shape       (2, 3, 4)
 PE.shape         (3, 4)
                   ↓
@@ -2882,7 +2894,7 @@ out.shape     (2, 3, 4)
 
 为了方便观察，接下来我们只跟踪第一句话中的「追」这个 token。
 
-```
+```python
 # 原始向量
 [0.2, 0.4, 0.1, 0.3]
 
@@ -2899,7 +2911,7 @@ out.shape     (2, 3, 4)
 
 ##### ① 执行多头自注意力
 
-```
+```python
 context = self.multi_head_attn(
     enc_in, enc_in, enc_in, attn_mask
 )
@@ -2907,7 +2919,7 @@ context = self.multi_head_attn(
 
 「追」这个 token 经过多头自注意力计算后得到：
 
-```
+```python
 context = [-1.90861, 1.75220, -0.85915, 0.84936]
 ```
 
@@ -2915,7 +2927,7 @@ context = [-1.90861, 1.75220, -0.85915, 0.84936]
 
 将原始输入与注意力结果逐元素相加。
 
-```
+```python
 residual = [ 1.04147, 0.94030,  0.11000, 1.29995]
 
 context  = [-1.90861, 1.75220, -0.85915, 0.84936]
@@ -2923,31 +2935,31 @@ context  = [-1.90861, 1.75220, -0.85915, 0.84936]
 
 得到：
 
-```
+```text
 [-0.86714, 2.69250, -0.74915, 2.14931]
 ```
 
 ##### ③ 第一次 LayerNorm
 
-```
+```python
 out = self.norm1(residual + context)
 ```
 
 得到：
 
-```
+```text
 [-1.02894, 1.15966, -0.95640, 0.82568]
 ```
 
 ##### ④ 经过 FFN
 
-```
+```python
 out = self.poswise_ffn(out)
 ```
 
 经过升维、ReLU、降维之后得到：
 
-```
+```text
 [0.07115, -0.10273, 0.03350, -0.24714]
 ```
 
@@ -2955,7 +2967,7 @@ out = self.poswise_ffn(out)
 
 将第一次 LayerNorm 的输出与 FFN 的输出相加。
 
-```
+```text
 [-1.02894,  1.15966, -0.95640,  0.82568]
                      +
 [ 0.07115, -0.10273,  0.03350, -0.24714]
@@ -2963,19 +2975,19 @@ out = self.poswise_ffn(out)
 
 得到：
 
-```
+```text
 [-0.95779, 1.05693, -0.92289, 0.57854]
 ```
 
 ##### ⑥ 第二次 LayerNorm
 
-```
+```python
 out = self.norm2(residual + out)
 ```
 
 得到：
 
-```
+```text
 [-1.00138, 1.24907, -0.96240, 0.71471]
 ```
 
@@ -2987,7 +2999,7 @@ out = self.norm2(residual + out)
 
 重复执行：
 
-```
+```text
 多头自注意力
       ↓
 残差连接
@@ -3003,7 +3015,7 @@ LayerNorm
 
 最终，「追」这个 token 的向量变成：
 
-```
+```text
 [0.03861, 1.18090, -1.57421, 0.35471]
 ```
 
@@ -3030,7 +3042,7 @@ LayerNorm
 
 我们先看网站中第一个类的实现。
 
-```
+```python
 class EncoderLayer(nn.Module):
 
     def __init__(self, dim: int, n: int, dff: int,
@@ -3069,7 +3081,7 @@ class EncoderLayer(nn.Module):
 
 #### 9.3.1 定义 EncoderLayer 类
 
-```
+```python
 class EncoderLayer(nn.Module):
 ```
 
@@ -3081,7 +3093,7 @@ class EncoderLayer(nn.Module):
 
 这就是 PyTorch 中常见的模块嵌套。
 
-```
+```text
 EncoderLayer
     ├── MultiHeadAttention
     │       ├── W_Q
@@ -3103,7 +3115,7 @@ EncoderLayer
 
 #### 9.3.2 初始化函数
 
-```
+```python
 def __init__(self, dim: int, n: int, dff: int,
              dropout_posffn: float, dropout_attn: float):
 ```
@@ -3120,7 +3132,7 @@ def __init__(self, dim: int, n: int, dff: int,
 
 例如创建一个编码器层。
 
-```
+```python
 layer = EncoderLayer(
     dim=512,
     n=8,
@@ -3132,7 +3144,7 @@ layer = EncoderLayer(
 
 #### 9.3.3 检查隐藏维度能否被头数整除
 
-```
+```python
 assert dim % n == 0
 ```
 
@@ -3142,7 +3154,7 @@ assert dim % n == 0
 
 例如：
 
-```
+```python
 512 % 8 == 0  # True
 ```
 
@@ -3150,14 +3162,14 @@ assert dim % n == 0
 
 如果设置：
 
-```
+```python
 dim = 512
 n = 7
 ```
 
 那么：
 
-```
+```python
 512 % 7 == 0  # False
 ```
 
@@ -3167,7 +3179,7 @@ n = 7
 
 #### 9.3.4 调用父类初始化函数
 
-```
+```python
 super(EncoderLayer, self).__init__()
 ```
 
@@ -3175,13 +3187,13 @@ super(EncoderLayer, self).__init__()
 
 也可以简写为：
 
-```
+```python
 super().__init__()
 ```
 
 #### 9.3.5 计算每个头的维度
 
-```
+```python
 hdim = dim // n
 ```
 
@@ -3189,14 +3201,14 @@ hdim = dim // n
 
 假设：
 
-```
+```python
 dim = 512
 n = 8
 ```
 
 那么：
 
-```
+```text
 hdim = 512 // 8
      = 64
 ```
@@ -3209,7 +3221,7 @@ $$
 
 对应之前讲解的拆分多头过程。
 
-```
+```text
 (2, 3, 512)
       ↓ view
 (2, 3, 8, 64)
@@ -3219,20 +3231,20 @@ $$
 
 #### 9.3.6 创建两个 LayerNorm
 
-```
+```python
 self.norm1 = nn.LayerNorm(dim)
 self.norm2 = nn.LayerNorm(dim)
 ```
 
 假设：
 
-```
+```python
 dim = 512
 ```
 
 那么就创建了两个 LayerNorm 模块。
 
-```
+```python
 self.norm1 = nn.LayerNorm(512)
 self.norm2 = nn.LayerNorm(512)
 ```
@@ -3246,7 +3258,7 @@ self.norm2 = nn.LayerNorm(512)
 
 假设输入为：
 
-```
+```text
 X.shape = (2, 3, 512)
 ```
 
@@ -3268,20 +3280,20 @@ $$
 
 之前我们也讨论过，LayerNorm 包含两组可学习参数。
 
-- $\gamma$ 用于缩放。
-- $\beta$ 用于平移。
+- γ 用于缩放。
+- β 用于平移。
 
 所以执行：
 
-```
+```python
 self.norm1 = nn.LayerNorm(512)
 ```
 
 会创建：
 
-```
-self.norm1.weight.shape  # (512,) 对应 gamma
-self.norm1.bias.shape    # (512,) 对应 beta
+```python
+self.norm1.weight.shape  # (512,) 对应 γ（gamma）
+self.norm1.bias.shape    # (512,) 对应 β（beta）
 ```
 
 `norm2` 同样会创建自己独立的两组参数。[PyTorch LayerNorm 文档](https://docs.pytorch.org/docs/main/generated/torch.nn.LayerNorm.html)
@@ -3296,7 +3308,7 @@ $$
 
 #### 9.3.7 创建多头注意力模块
 
-```
+```python
 self.multi_head_attn = MultiHeadAttention(
     hdim, hdim, dim, n, dropout_attn
 )
@@ -3306,7 +3318,7 @@ self.multi_head_attn = MultiHeadAttention(
 
 回顾一下你在 `transformer.py` 里面定义的初始化函数。
 
-```
+```python
 def __init__(self, d_k, d_v, d_model, num_heads, p=0.):
 ```
 
@@ -3322,7 +3334,7 @@ def __init__(self, d_k, d_v, d_model, num_heads, p=0.):
 
 所以这一行实际上等价于：
 
-```
+```python
 self.multi_head_attn = MultiHeadAttention(
     d_k=64,
     d_v=64,
@@ -3334,7 +3346,7 @@ self.multi_head_attn = MultiHeadAttention(
 
 在执行这一行的时候，就会进入你之前手写的 `MultiHeadAttention.__init__()`，创建并初始化：
 
-```
+```python
 self.W_Q
 self.W_K
 self.W_V
@@ -3346,7 +3358,7 @@ self.dropout
 
 #### 9.3.8 创建 FFN 模块
 
-```
+```python
 self.poswise_ffn = PoswiseFFN(
     dim, dff, p=dropout_posffn
 )
@@ -3356,7 +3368,7 @@ self.poswise_ffn = PoswiseFFN(
 
 相当于：
 
-```
+```python
 self.poswise_ffn = PoswiseFFN(
     d_model=512,
     d_ff=2048,
@@ -3366,7 +3378,7 @@ self.poswise_ffn = PoswiseFFN(
 
 内部会创建：
 
-```
+```python
 self.fc1 = nn.Linear(512, 2048)
 self.fc2 = nn.Linear(2048, 512)
 self.relu = nn.ReLU(inplace=True)
@@ -3379,7 +3391,7 @@ self.dropout = nn.Dropout(p=0.1)
 
 #### 9.3.9 定义前向传播函数
 
-```
+```python
 def forward(self, enc_in, attn_mask):
 ```
 
@@ -3398,7 +3410,7 @@ def forward(self, enc_in, attn_mask):
 
 #### 9.3.10 保存第一次残差连接需要使用的输入
 
-```
+```python
 residual = enc_in
 ```
 
@@ -3414,7 +3426,7 @@ $$
 
 因此需要保留原始输入 X。
 
-```
+```text
 enc_in ────────────────┐
    │                   │
    ↓                   │
@@ -3430,7 +3442,7 @@ context                │
 
 ##### 这里会发生数据复制吗？
 
-```
+```python
 residual = enc_in
 ```
 
@@ -3438,7 +3450,7 @@ residual = enc_in
 
 这是一个普通的 Python 对象赋值，两个变量指向同一个张量对象。
 
-```
+```text
 enc_in   ──────┐
                ├──→ 同一个 Tensor
 residual ──────┘
@@ -3446,7 +3458,7 @@ residual ──────┘
 
 如果执行：
 
-```
+```python
 residual = enc_in.clone()
 ```
 
@@ -3456,7 +3468,7 @@ residual = enc_in.clone()
 
 #### 9.3.11 执行多头自注意力
 
-```
+```python
 context = self.multi_head_attn(
     enc_in, enc_in, enc_in, attn_mask
 )
@@ -3468,13 +3480,13 @@ context = self.multi_head_attn(
 
 回顾一下你自己写的 MultiHeadAttention 的前向函数。
 
-```
+```python
 def forward(self, Q, K, V, attn_mask):
 ```
 
 因此参数对应关系为：
 
-```
+```python
 Q = enc_in
 K = enc_in
 V = enc_in
@@ -3485,7 +3497,7 @@ attn_mask = attn_mask
 
 但是要注意，进入多头注意力内部之后，还需要分别经过不同的线性投影。
 
-```
+```python
 Q = self.W_Q(Q)
 K = self.W_K(K)
 V = self.W_V(V)
@@ -3509,7 +3521,7 @@ $$
 
 整个过程我们已经在 9.2 中学习过了。
 
-```
+```text
                 enc_in
                    │
         ┌──────────┼──────────┐
@@ -3537,7 +3549,7 @@ $$
 
 最后得到：
 
-```
+```text
 context.shape = (2, 3, 512)
 ```
 
@@ -3545,20 +3557,20 @@ context.shape = (2, 3, 512)
 
 #### 9.3.12 第一次残差连接和 LayerNorm
 
-```
+```python
 out = self.norm1(residual + context)
 ```
 
 拆开之后相当于：
 
-```
+```python
 out = residual + context
 out = self.norm1(out)
 ```
 
 形状变化为：
 
-```
+```text
 residual      (2, 3, 512)
 context       (2, 3, 512)
                    ↓ 逐元素相加
@@ -3577,7 +3589,7 @@ $$
 
 #### 9.3.13 保存第二次残差连接需要使用的输入
 
-```
+```python
 residual = out
 ```
 
@@ -3585,14 +3597,14 @@ residual = out
 
 注意，两次保存的数据不同。
 
-```
+```python
 # 第一次
 residual = enc_in
 ```
 
 保存的是整个 EncoderLayer 的原始输入。
 
-```
+```python
 # 第二次
 residual = out
 ```
@@ -3613,7 +3625,7 @@ $$
 
 #### 9.3.14 执行 FFN
 
-```
+```python
 out = self.poswise_ffn(out)
 ```
 
@@ -3621,7 +3633,7 @@ out = self.poswise_ffn(out)
 
 内部依次执行：
 
-```
+```python
 out = self.fc1(X)
 out = self.relu(out)
 out = self.fc2(out)
@@ -3630,7 +3642,7 @@ out = self.dropout(out)
 
 形状变化：
 
-```
+```text
 (2, 3, 512)
       ↓ Linear
 (2, 3, 2048)
@@ -3644,7 +3656,7 @@ out = self.dropout(out)
 
 #### 9.3.15 第二次残差连接和 LayerNorm
 
-```
+```python
 out = self.norm2(residual + out)
 ```
 
@@ -3656,13 +3668,13 @@ $$
 
 最终形状依然为：
 
-```
+```text
 (2, 3, 512)
 ```
 
 #### 9.3.16 返回当前编码器层的结果
 
-```
+```python
 return out
 ```
 
@@ -3688,7 +3700,7 @@ $$
 
 接下来需要将多个 EncoderLayer 组装起来。
 
-```
+```python
 class Encoder(nn.Module):
 
     def __init__(self, dropout_emb, dropout_posffn, dropout_attn,
@@ -3731,13 +3743,13 @@ class Encoder(nn.Module):
 
 #### 9.4.1 初始化 Encoder
 
-```
+```python
 class Encoder(nn.Module):
 ```
 
 定义完整编码器类。
 
-```
+```python
 def __init__(self, dropout_emb, dropout_posffn, dropout_attn,
              num_layers, enc_dim, num_heads, dff, tgt_len):
 ```
@@ -3757,7 +3769,7 @@ def __init__(self, dropout_emb, dropout_posffn, dropout_attn,
 
 例如：
 
-```
+```python
 encoder = Encoder(
     dropout_emb=0.1,
     dropout_posffn=0.1,
@@ -3772,7 +3784,7 @@ encoder = Encoder(
 
 #### 9.4.2 调用父类初始化函数并保存属性
 
-```
+```python
 super(Encoder, self).__init__()
 
 self.tgt_len = tgt_len
@@ -3784,7 +3796,7 @@ self.tgt_len = tgt_len
 
 例如：
 
-```
+```python
 encoder.tgt_len  # 2048
 ```
 
@@ -3796,7 +3808,7 @@ encoder.tgt_len  # 2048
 
 #### 9.4.3 创建固定的正弦位置编码表
 
-```
+```python
 self.pos_emb = nn.Embedding.from_pretrained(
     pos_sinusoid_embedding(tgt_len, enc_dim),
     freeze=True
@@ -3809,13 +3821,13 @@ self.pos_emb = nn.Embedding.from_pretrained(
 
 ##### 第一步，生成位置编码矩阵
 
-```
+```python
 PE = pos_sinusoid_embedding(2048, 512)
 ```
 
 得到：
 
-```
+```text
 PE.shape = (2048, 512)
 ```
 
@@ -3823,7 +3835,7 @@ PE.shape = (2048, 512)
 
 ##### 第二步，创建位置编码查找表
 
-```
+```python
 self.pos_emb = nn.Embedding.from_pretrained(
     PE,
     freeze=True
@@ -3836,7 +3848,7 @@ self.pos_emb = nn.Embedding.from_pretrained(
 
 之后只需要传入位置索引，就可以查找对应的位置编码。
 
-```
+```python
 positions = torch.tensor([0, 1, 2])
 
 PE = self.pos_emb(positions)
@@ -3844,7 +3856,7 @@ PE = self.pos_emb(positions)
 
 得到：
 
-```
+```text
 PE.shape = (3, 512)
 ```
 
@@ -3852,7 +3864,7 @@ PE.shape = (3, 512)
 
 #### 9.4.4 创建 Embedding Dropout
 
-```
+```python
 self.emb_dropout = nn.Dropout(dropout_emb)
 ```
 
@@ -3868,7 +3880,7 @@ self.emb_dropout = nn.Dropout(dropout_emb)
 
 #### 9.4.5 创建多个 EncoderLayer
 
-```
+```python
 self.layers = nn.ModuleList([
     EncoderLayer(
         enc_dim, num_heads, dff,
@@ -3886,13 +3898,13 @@ self.layers = nn.ModuleList([
 
 先看一个简单的 Python 例子。
 
-```
+```python
 numbers = [i for i in range(5)]
 ```
 
 等价于：
 
-```
+```python
 numbers = []
 
 for i in range(5):
@@ -3901,13 +3913,13 @@ for i in range(5):
 
 最终得到：
 
-```
+```text
 [0, 1, 2, 3, 4]
 ```
 
 再回到网站中的代码。
 
-```
+```python
 [
     EncoderLayer(...)
     for _ in range(num_layers)
@@ -3916,13 +3928,13 @@ for i in range(5):
 
 假设：
 
-```
+```python
 num_layers = 6
 ```
 
 那么它相当于：
 
-```
+```python
 layers = []
 
 for _ in range(6):
@@ -3938,7 +3950,7 @@ for _ in range(6):
 
 ##### ② 这里的下划线 `_` 是什么意思？
 
-```
+```python
 for _ in range(6):
 ```
 
@@ -3948,7 +3960,7 @@ for _ in range(6):
 
 下面两种写法在这里具有相同的效果。
 
-```
+```python
 for i in range(6):
     layer = EncoderLayer(...)
 for _ in range(6):
@@ -3959,7 +3971,7 @@ for _ in range(6):
 
 我们已经知道 Python 本身有列表。
 
-```
+```python
 layers = []
 ```
 
@@ -3969,7 +3981,7 @@ layers = []
 
 假设我们使用普通列表保存模块。
 
-```
+```python
 self.layers = [
     EncoderLayer(...),
     EncoderLayer(...),
@@ -3981,19 +3993,19 @@ self.layers = [
 
 因此可能出现：
 
-```
+```python
 encoder.parameters()
 ```
 
 无法获取这些层的参数。
 
-```
+```python
 encoder.to("cuda")
 ```
 
 无法自动将这些层的参数移动到 GPU。
 
-```
+```python
 encoder.state_dict()
 ```
 
@@ -4003,7 +4015,7 @@ encoder.state_dict()
 
 它同时也支持普通列表的访问方式。
 
-```
+```python
 self.layers[0]  # 第一个 EncoderLayer
 self.layers[1]  # 第二个 EncoderLayer
 self.layers[2]  # 第三个 EncoderLayer
@@ -4015,7 +4027,7 @@ self.layers[2]  # 第三个 EncoderLayer
 
 网站中的写法：
 
-```
+```python
 self.layers = nn.ModuleList([
     EncoderLayer(...)
     for _ in range(6)
@@ -4026,7 +4038,7 @@ self.layers = nn.ModuleList([
 
 但是如果你写成：
 
-```
+```python
 layer = EncoderLayer(...)
 
 self.layers = nn.ModuleList(
@@ -4036,7 +4048,7 @@ self.layers = nn.ModuleList(
 
 就会变成：
 
-```
+```text
 layers[0] ──┐
 layers[1] ──┤
 layers[2] ──┤
@@ -4053,7 +4065,7 @@ layers[5] ──┘
 
 #### 9.4.6 定义 Encoder 的前向传播函数
 
-```
+```python
 def forward(self, X, X_lens, mask=None):
 ```
 
@@ -4085,19 +4097,19 @@ def forward(self, X, X_lens, mask=None):
 
 #### 9.4.7 获取当前序列长度
 
-```
+```python
 seq_len = X.size(1)
 ```
 
 假设：
 
-```
+```text
 X.shape = (2, 3, 512)
 ```
 
 那么：
 
-```
+```python
 X.size(0)  # 2
 X.size(1)  # 3
 X.size(2)  # 512
@@ -4105,7 +4117,7 @@ X.size(2)  # 512
 
 因此：
 
-```
+```python
 seq_len = 3
 ```
 
@@ -4113,7 +4125,7 @@ seq_len = 3
 
 注意区分下面三个变量。
 
-```
+```python
 tgt_len = 2048         # 位置编码表容量
 
 seq_len = 3            # 当前输入的序列长度
@@ -4123,7 +4135,7 @@ X_lens = [3, 2]        # 每句话的真实长度
 
 #### 9.4.8 给输入添加位置编码
 
-```
+```python
 out = X + self.pos_emb(
     torch.arange(seq_len, device=X.device)
 )
@@ -4133,7 +4145,7 @@ out = X + self.pos_emb(
 
 ##### 第一步，生成位置编号
 
-```
+```python
 positions = torch.arange(
     seq_len,
     device=X.device
@@ -4142,7 +4154,7 @@ positions = torch.arange(
 
 得到：
 
-```
+```text
 tensor([0, 1, 2])
 ```
 
@@ -4150,7 +4162,7 @@ tensor([0, 1, 2])
 
 例如：
 
-```
+```text
 X.device = cuda:0
 ```
 
@@ -4158,20 +4170,23 @@ X.device = cuda:0
 
 ##### 第二步，查找位置编码
 
-```
+```python
 PE = self.pos_emb(positions)
 ```
 
 得到：
 
-```
+```text
 PE.shape = (3, 512)
 ```
 
 ##### 第三步，利用广播机制相加
 
-```
+```python
 out = X + PE
+```
+
+```text
 X.shape       (2, 3, 512)
 
 PE.shape         (3, 512)
@@ -4185,7 +4200,7 @@ out.shape     (2, 3, 512)
 
 #### 9.4.9 执行 Dropout
 
-```
+```python
 out = self.emb_dropout(out)
 ```
 
@@ -4193,13 +4208,13 @@ out = self.emb_dropout(out)
 
 形状不发生变化。
 
-```
+```text
 out.shape = (2, 3, 512)
 ```
 
 #### 9.4.10 依次执行所有 EncoderLayer
 
-```
+```python
 for layer in self.layers:
     out = layer(out, mask)
 ```
@@ -4210,7 +4225,7 @@ for layer in self.layers:
 
 那么展开之后相当于：
 
-```
+```python
 out = self.layers[0](out, mask)
 
 out = self.layers[1](out, mask)
@@ -4226,7 +4241,7 @@ out = self.layers[5](out, mask)
 
 或者我们将每次计算的输出保存为不同的变量，更方便理解。
 
-```
+```python
 X0 = X + PE
 
 X1 = self.layers[0](X0, mask)
@@ -4248,13 +4263,13 @@ X6 = self.layers[5](X5, mask)
 
 并且每一次：
 
-```
+```python
 out = layer(out, mask)
 ```
 
 都会调用刚才实现的 `EncoderLayer.forward()`，完整执行一次：
 
-```
+```python
 residual = enc_in
 
 context = self.multi_head_attn(
@@ -4276,7 +4291,7 @@ out = self.norm2(residual + out)
 
 假设原始输入是：
 
-```
+```text
 猫 追 狗
 狗 跑 PAD
 ```
@@ -4298,13 +4313,13 @@ out = self.norm2(residual + out)
 
 #### 9.4.11 返回 Encoder 的最终输出
 
-```
+```python
 return out
 ```
 
 返回最后一个 EncoderLayer 的计算结果。
 
-```
+```text
 enc_out.shape = (2, 3, 512)
 ```
 
@@ -4322,7 +4337,7 @@ enc_out.shape = (2, 3, 512)
 
 假设：
 
-```
+```python
 d_model = 512
 num_heads = 8
 d_ff = 2048
@@ -4382,11 +4397,11 @@ $$
 
 <a id="sec-9-6"></a>
 
-### 9.6 「9.5 小节总结」
+### 9.6 Encoder 小结与数据流示意图
 
 最后将整个 Encoder 的数据流串起来。
 
-```
+```text
 输入 X                         (2, 3, 512)
     ↓
 添加正弦位置编码               (2, 3, 512)
@@ -4444,7 +4459,7 @@ Embedding Dropout              (2, 3, 512)
 
 ### 10.1 一个偏置向量如何加到两个 token 上？
 
-假设输入 `X.shape = (2, 3)`，每行代表一个 token。用 `W_Q = nn.Linear(3, 3)` 做投影时，公式里的 $W_Q$ 对应形状为 `(3, 3)` 的 `W_Q.weight`，$b_Q$ 对应形状为 `(3,)` 的 `W_Q.bias`。
+假设输入 `X.shape = (2, 3)`，每行代表一个 token。用 `W_Q = nn.Linear(3, 3)` 做投影时，公式里的 `W_Q` 对应形状为 `(3, 3)` 的 `W_Q.weight`，`b_Q` 对应形状为 `(3,)` 的 `W_Q.bias`。
 
 $$
 Q = XW_Q^T + b_Q
@@ -4475,7 +4490,7 @@ $$
 
 ### 10.2 `nn.Linear` 的参数量怎么算？
 
-`nn.Linear(in_features, out_features)` 默认启用偏置。设输入维度为 $d_{\mathrm{in}}$，输出维度为 $d_{\mathrm{out}}$。
+`nn.Linear(in_features, out_features)` 默认启用偏置。设输入维度为 `d_in`，输出维度为 `d_out`。
 
 $$
 \text{参数量} =
@@ -4500,3 +4515,1020 @@ $$
 | **FFN 合计** | **2 × 512 × 2048** | **2048 + 512** | **2,099,712** |
 
 注意力中的 4 代表四个线性投影。Q、K、V 各自的 512 维会拆成 8 个 64 维的头，计算参数量时无需再乘一次头数。FFN 的 `ReLU` 和 `Dropout` 都没有可学习参数。
+
+<a id="sec-11"></a>
+
+## 11. DecoderLayer 和 Decoder
+
+[教程 9.6 DecoderLayer 与 Decoder](https://caomaolufei.github.io/AIInfraGuide/guides/模块一-前置知识/transformer/32-transformer全貌及代码实现/#96-decoderlayer-与-decoder) 和上一小节 9.5 的代码结构非常相似，重点理解**交叉注意力 Cross-Attention 和两种 Mask**。
+
+<a id="sec-11-1"></a>
+
+### 11.1 复习 DecoderLayer 和 Decoder
+
+先对比一下 EncoderLayer 和 DecoderLayer。
+
+```text
+     EncoderLayer                  DecoderLayer
+          │                             │
+          ↓                             ↓
+    Self-Attention            Masked Self-Attention
+          ↓                             ↓
+    Add & LayerNorm              Add & LayerNorm
+          │                             ↓
+          │                       Cross-Attention ← Encoder 输出
+          │                             ↓
+          │                      Add & LayerNorm
+          ↓                             ↓
+         FFN                           FFN
+          ↓                             ↓
+    Add & LayerNorm              Add & LayerNorm
+          ↓                             ↓
+        输出                           输出
+```
+
+DecoderLayer 比 EncoderLayer 多了一个交叉注意力模块和一组残差连接、LayerNorm。
+
+| 模块            | EncoderLayer | DecoderLayer |
+| --------------- | ------------ | ------------ |
+| Self-Attention  | 双向         | 因果掩码     |
+| Cross-Attention | 无           | 有           |
+| FFN             | 1 个         | 1 个         |
+| LayerNorm       | 2 个         | 3 个         |
+| 残差连接        | 2 次         | 3 次         |
+
+而完整的 Decoder 负责词嵌入、位置编码和多个 DecoderLayer 的串联。
+
+<a id="sec-11-2"></a>
+
+### 11.2 用翻译实例理解 Decoder
+
+假设我们要完成下面的翻译任务。
+
+```text
+中文输入    猫 追 狗
+英文输出    cat chases dog
+```
+
+在训练阶段，我们可以这样准备数据。
+
+```text
+Encoder 输入     猫      追       狗
+
+Decoder 输入    <BOS>   cat     chases    dog
+预测目标         cat    chases   dog      <EOS>
+```
+
+`<BOS>` 表示序列开始，`<EOS>` 表示序列结束。
+
+假设：
+
+```python
+batch_size = 1
+enc_len = 3
+dec_len = 4
+d_model = 4
+num_heads = 2
+```
+
+#### 11.2.1 掩码自注意力（Masked Self-Attention）
+
+Decoder 首先在英文序列内部执行自注意力。
+
+```text
+             BOS    cat   chases   dog
+BOS           ✓      ×      ×       ×
+cat           ✓      ✓      ×       ×
+chases        ✓      ✓      ✓       ×
+dog           ✓      ✓      ✓       ✓
+```
+
+例如在 `cat` 这个位置预测 `chases` 时，只能看到 `<BOS>` 和 `cat`，防止提前看到正确答案。
+
+对应的因果掩码形状为：
+
+```text
+dec_mask.shape = (1, 4, 4)
+```
+
+#### 11.2.2 交叉注意力（Cross-Attention）
+
+接下来，Decoder 需要获取中文原文的信息。
+
+```text
+              猫     追     狗
+BOS           ✓      ✓      ✓
+cat           ✓      ✓      ✓
+chases        ✓      ✓      ✓
+dog           ✓      ✓      ✓
+```
+
+这里所有英文位置都可以关注完整的中文输入。
+
+例如，在 `cat` 这个位置，模型可以通过交叉注意力关注中文中的「追」，帮助预测下一个英文 token。
+
+此时：
+
+```text
+Q 来自 Decoder      (1, 4, 4)
+K 来自 Encoder      (1, 3, 4)
+V 来自 Encoder      (1, 3, 4)
+```
+
+拆分多头之后：
+
+```text
+Q                   (1, 2, 4, 2)
+K                   (1, 2, 3, 2)
+
+Q @ K.transpose     (1, 2, 4, 3)
+```
+
+所以交叉注意力掩码的形状为：
+
+```text
+dec_enc_mask.shape = (1, 4, 3)
+```
+
+这个掩码只需要屏蔽 Encoder 输入中的 PAD，当前例子没有 PAD，因此全部为 False。
+
+#### 11.2.3 前馈神经网络（FFN）
+
+对融合了英文历史信息和中文原文信息的每个 token 进行独立的非线性加工。
+
+最终输出形状：
+
+```text
+dec_out.shape = (1, 4, 4)
+```
+
+注意，此时输出仍然是隐藏向量。下一小节 9.7 才会通过 LM Head 映射到词表大小，得到 logits。
+
+------
+
+<a id="sec-11-3"></a>
+
+### 11.3 逐行讲解 DecoderLayer 的代码
+
+#### 11.3.1 初始化函数
+
+```python
+class DecoderLayer(nn.Module):
+
+    def __init__(self, dim, n, dff, dropout_posffn, dropout_attn):
+
+        assert dim % n == 0
+        super(DecoderLayer, self).__init__()
+        hdim = dim // n
+```
+
+这几行和 EncoderLayer 完全一样。
+
+- `dim` 表示隐藏维度。
+- `n` 表示注意力头数。
+- `dff` 表示 FFN 中间维度。
+- `hdim` 表示每个头的特征维度。
+
+```python
+self.norm1 = nn.LayerNorm(dim)
+self.norm2 = nn.LayerNorm(dim)
+self.norm3 = nn.LayerNorm(dim)
+```
+
+创建三个独立的 LayerNorm，分别用于三个子层之后。
+
+```python
+self.poswise_ffn = PoswiseFFN(dim, dff, p=dropout_posffn)
+```
+
+创建之前手写的 FFN 模块。
+
+```python
+self.dec_attn = MultiHeadAttention(
+    hdim, hdim, dim, n, dropout_attn
+)
+
+self.enc_dec_attn = MultiHeadAttention(
+    hdim, hdim, dim, n, dropout_attn
+)
+```
+
+这里创建了两个多头注意力对象。
+
+| 对象                | 用途                                |
+| ------------------- | ----------------------------------- |
+| `self.dec_attn`     | Decoder 内部的因果自注意力          |
+| `self.enc_dec_attn` | Encoder 与 Decoder 之间的交叉注意力 |
+
+**两个对象使用同一个类创建，但拥有各自独立的权重矩阵。**
+
+这里也体现了我们之前手写 MultiHeadAttention 时，将 Q、K、V 分别作为输入参数的好处。一个类就可以实现多种注意力机制。
+
+#### 11.3.2 前向传播函数
+
+```python
+def forward(self, dec_in, enc_out, dec_mask, dec_enc_mask):
+```
+
+接收四个参数。
+
+| 参数         | 含义                   | 本例形状    |
+| ------------ | ---------------------- | ----------- |
+| dec_in       | 当前 DecoderLayer 输入 | `(1, 4, 4)` |
+| enc_out      | Encoder 最终输出       | `(1, 3, 4)` |
+| dec_mask     | 因果掩码               | `(1, 4, 4)` |
+| dec_enc_mask | 交叉注意力掩码         | `(1, 4, 3)` |
+
+##### 第一步，Masked Self-Attention
+
+```python
+residual = dec_in
+
+context = self.dec_attn(
+    dec_in, dec_in, dec_in, dec_mask
+)
+
+dec_out = self.norm1(residual + context)
+```
+
+- 保存原始输入，用于残差连接。
+- Q、K、V 的输入全部来自 Decoder。
+- 使用因果掩码，防止看到未来 token。
+- 残差相加后进行 LayerNorm。
+
+##### 第二步，Cross-Attention
+
+```python
+residual = dec_out
+
+context = self.enc_dec_attn(
+    dec_out, enc_out, enc_out, dec_enc_mask
+)
+
+dec_out = self.norm2(residual + context)
+```
+
+这是整节最重要的代码。
+
+回顾你之前写的函数定义。
+
+```python
+def forward(self, Q, K, V, attn_mask):
+```
+
+因此这里的参数对应关系为：
+
+```python
+Q = dec_out
+K = enc_out
+V = enc_out
+attn_mask = dec_enc_mask
+```
+
+可以直观理解为，Decoder 带着自己当前的需求（Q），去 Encoder 提供的信息中进行匹配（K），然后提取需要的信息（V）。
+
+```text
+Decoder 当前输出              Encoder 最终输出
+       │                        │
+       ↓                   ┌────┴────┐
+      W_Q                 W_K       W_V
+       ↓                   ↓         ↓
+       Q                   K         V
+       └─────────┬─────────┘         │
+                 ↓                   │
+          Softmax(QKᵀ/√d_k + M)      │
+                 └──────── × ────────┘
+                           ↓
+                      输出投影
+```
+
+##### 第三步，FFN
+
+```python
+residual = dec_out
+
+out = self.poswise_ffn(dec_out)
+
+dec_out = self.norm3(residual + out)
+
+return dec_out
+```
+
+与 EncoderLayer 中的 FFN 处理过程相同。
+
+完成非线性特征变换、残差连接和 LayerNorm，最后返回当前层的输出。
+
+------
+
+<a id="sec-11-4"></a>
+
+### 11.4 逐行讲解完整 Decoder 的代码
+
+#### 11.4.1 创建 Token Embedding
+
+```python
+self.tgt_emb = nn.Embedding(tgt_vocab_size, dec_dim)
+```
+
+这是与上一小节 Encoder 的一个重要区别。
+
+假设：
+
+```python
+tgt_vocab_size = 32000
+dec_dim = 512
+```
+
+那么这里会创建一个可学习的词嵌入矩阵。
+
+```text
+self.tgt_emb.weight.shape = (32000, 512)
+```
+
+每个 Token ID 对应一个 512 维的向量。
+
+```python
+self.dropout_emb = nn.Dropout(p=dropout_emb)
+```
+
+创建输入阶段的 Dropout 模块。
+
+#### 11.4.2 创建位置编码表
+
+```python
+self.pos_emb = nn.Embedding.from_pretrained(
+    pos_sinusoid_embedding(tgt_len, dec_dim),
+    freeze=True
+)
+```
+
+和 Encoder 中的实现一样，提前计算正弦位置编码。
+
+注意区分两个 Embedding。
+
+| 模块           | 查询依据 | 是否参与训练 |
+| -------------- | -------- | ------------ |
+| `self.tgt_emb` | Token ID | 是           |
+| `self.pos_emb` | 位置编号 | 否           |
+
+#### 11.4.3 创建多个 DecoderLayer
+
+```python
+self.layers = nn.ModuleList([
+    DecoderLayer(
+        dec_dim, num_heads, dff,
+        dropout_posffn, dropout_attn
+    )
+    for _ in range(num_layers)
+])
+```
+
+假设 `num_layers=6`，就创建六个独立的 DecoderLayer。
+
+和上一小节的 Encoder 逻辑一致。
+
+#### 11.4.4 Decoder 的前向传播
+
+```python
+def forward(self, labels, enc_out, dec_mask, dec_enc_mask):
+```
+
+这里的 `labels` 表示传入 Decoder 的 Token ID 序列。实际训练时要注意将目标序列右移，构造前面例子中的 Decoder 输入。
+
+假设：
+
+```python
+labels = torch.tensor([[0, 5, 8, 12]])
+```
+
+对应：
+
+```text
+0     5      8       12
+BOS   cat    chases  dog
+```
+
+##### 第一步，获取词向量
+
+```python
+tgt_emb = self.tgt_emb(labels)
+```
+
+形状变化：
+
+```text
+(1, 4) → (1, 4, 512)
+```
+
+##### 第二步，获取位置编码
+
+```python
+pos_emb = self.pos_emb(
+    torch.arange(labels.size(1), device=labels.device)
+)
+```
+
+拆开来看：
+
+```python
+labels.size(1)       # 4
+
+positions = torch.arange(4)
+# tensor([0, 1, 2, 3])
+
+pos_emb = self.pos_emb(positions)
+# shape (4, 512)
+```
+
+##### 第三步，相加并执行 Dropout
+
+```python
+dec_out = self.dropout_emb(tgt_emb + pos_emb)
+```
+
+利用广播机制完成相加。
+
+```text
+tgt_emb    (1, 4, 512)
+pos_emb       (4, 512)
+                ↓
+dec_out    (1, 4, 512)
+```
+
+##### 第四步，依次执行所有 DecoderLayer
+
+```python
+for layer in self.layers:
+    dec_out = layer(
+        dec_out, enc_out, dec_mask, dec_enc_mask
+    )
+
+return dec_out
+```
+
+假设有三层，展开之后相当于：
+
+```python
+X1 = self.layers[0](X0, enc_out, dec_mask, dec_enc_mask)
+
+X2 = self.layers[1](X1, enc_out, dec_mask, dec_enc_mask)
+
+X3 = self.layers[2](X2, enc_out, dec_mask, dec_enc_mask)
+```
+
+这里需要特别注意：
+
+**每一层 DecoderLayer 都会访问同一份 Encoder 最终输出 `enc_out`。**
+
+```text
+Encoder 最终输出 ──────┬────────────┬────────────┐
+                      ↓            ↓            ↓
+输入 ───────────→ Decoder 1 ──→ Decoder 2 ──→ Decoder 3 ──→ 输出
+```
+
+虽然 `enc_out` 相同，但每层 Cross-Attention 拥有独立的 K、V 投影矩阵，因此提取信息的方式可以不同。
+
+------
+
+<a id="sec-11-5"></a>
+
+### 11.5 三种注意力机制的对比
+
+你需要记住三种注意力机制的区别。
+
+| 注意力机制             | Q 来源  | K、V 来源 | 掩码                 |
+| ---------------------- | ------- | --------- | -------------------- |
+| Encoder Self-Attention | Encoder | Encoder   | Padding Mask         |
+| Decoder Self-Attention | Decoder | Decoder   | Causal Mask          |
+| Cross-Attention        | Decoder | Encoder   | Encoder Padding Mask |
+
+我也使用你之前手写的组件实际验证了因果掩码。修改 Decoder 输入的最后一个 token 后，前面三个位置的输出变化量全部为 0，符合预期。
+
+你现在可以在 `Encoder` 类后面继续手写 `DecoderLayer` 和 `Decoder` 了。下一节 9.7 就可以将整个 Transformer 组装起来。
+
+<a id="sec-12"></a>
+
+## 12. Transformer 的组装与前向验证
+
+今天我们把 [9.7 组装完整 Transformer](https://caomaolufei.github.io/AIInfraGuide/guides/模块一-前置知识/transformer/32-transformer全貌及代码实现/#97-组装完整-transformer) 和 [9.8 前向验证](https://caomaolufei.github.io/AIInfraGuide/guides/模块一-前置知识/transformer/32-transformer全貌及代码实现/#98-前向验证) 放在一起学习。
+
+前面 9.1～9.6 已经实现了所有核心组件，现在只剩下两件事。
+
+- **9.7** 将各个组件连接起来，构建完整模型。
+- **9.8** 构造输入数据，实际运行模型，验证计算过程。
+
+<a id="sec-12-1"></a>
+
+![image-20261221214547355](./assets/image-20261221214547355.png)
+
+
+
+### 12.1 组装完整的 Transformer
+
+#### 12.1.1 理解整体结构
+
+网站这里使用的是一个类似语音识别的例子，输入是语音特征，输出是目标 token 的预测分数。
+
+假设使用网站 9.8 中的参数，整个数据流如下。
+
+![image-20261221214741913](./assets/image-20261221214741913.png)
+
+这里比之前的 Encoder 和 Decoder 多了两个组件。
+
+| 组件     | 作用                                                       |
+| -------- | ---------------------------------------------------------- |
+| Frontend | 将原始输入特征转换成模型需要的隐藏维度                     |
+| LM Head  | 将 Decoder 输出的隐藏向量转换成词表中每个 token 的预测分数 |
+
+#### 12.1.2 初始化 Transformer
+
+```python
+class Transformer(nn.Module):
+
+    def __init__(self, frontend: nn.Module, encoder: Encoder,
+                 decoder: Decoder, dec_out_dim: int, vocab: int):
+
+        super().__init__()
+
+        self.frontend = frontend
+        self.encoder = encoder
+        self.decoder = decoder
+
+        self.linear = nn.Linear(dec_out_dim, vocab)
+```
+
+这里有一个和之前不同的写法。
+
+```python
+self.encoder = encoder
+self.decoder = decoder
+```
+
+之前我们都是在初始化函数内部创建对象，例如：
+
+```python
+self.fc1 = nn.Linear(512, 2048)
+```
+
+这里则是提前在外部创建好 Encoder 和 Decoder 对象，然后通过参数传进来。
+
+```python
+encoder = Encoder(...)
+decoder = Decoder(...)
+
+model = Transformer(
+    feature_extractor,
+    encoder,
+    decoder,
+    512,
+    26
+)
+```
+
+最后这一行：
+
+```python
+self.linear = nn.Linear(dec_out_dim, vocab)
+```
+
+就是创建我们之前多次提到的 **LM Head**。
+
+假设隐藏维度为 512，词表大小为 26。
+
+```python
+self.linear = nn.Linear(512, 26)
+```
+
+每个 token 的 512 维隐藏向量最终会被转换成 26 个 logits。
+
+------
+
+<a id="sec-12-2"></a>
+
+### 12.2 Transformer 的前向传播
+
+#### 12.2.1 接收输入数据
+
+```python
+def forward(self, X, X_lens, labels):
+```
+
+一共有三个输入。
+
+| 参数   | 含义                    | shape           |
+| ------ | ----------------------- | --------------- |
+| X      | Encoder 输入特征        | `(16, 100, 80)` |
+| X_lens | 每条输入序列的真实长度  | `(16,)`         |
+| labels | Decoder 输入的 Token ID | `(16, 50)`      |
+
+```python
+X_lens, labels = X_lens.long(), labels.long()
+```
+
+`.long()` 将张量转换为 `torch.int64` 类型，因为序列长度和 Token ID 都使用整数表示。
+
+```python
+b, device = X.size(0), X.device
+```
+
+获取 batch 大小和输入所在设备。
+
+```python
+b = 16
+device = X.device
+```
+
+#### 12.2.2 执行 Frontend
+
+```python
+out = self.frontend(X)
+```
+
+假设外部传入的是：
+
+```python
+feature_extractor = nn.Linear(80, 512)
+```
+
+那么形状变化为：
+
+```text
+(16, 100, 80)
+       ↓
+Linear(80, 512)
+       ↓
+(16, 100, 512)
+```
+
+这里的 80 表示每一个语音帧使用 80 个特征值表示。Frontend 负责将这 80 个特征映射到 512 维。
+
+如果我们做的是文本翻译，这里的 Frontend 也可以换成 Token Embedding。
+
+#### 12.2.3 生成 Encoder Mask 并执行 Encoder
+
+```python
+max_feat_len = out.size(1)
+```
+
+得到当前输入的序列长度 100。
+
+```python
+enc_mask = get_len_mask(
+    b, max_feat_len, X_lens, device
+)
+```
+
+调用我们 9.1 手写的第一个掩码函数，屏蔽输入中的 PAD。
+
+```text
+enc_mask.shape = (16, 100, 100)
+```
+
+这也解释了之前 9.5 中为什么 Encoder 内部没有使用 `X_lens` 生成掩码，网站将这一步放到了 Transformer 中统一处理。
+
+```python
+enc_out = self.encoder(out, X_lens, enc_mask)
+```
+
+执行添加位置编码和六层 EncoderLayer。
+
+```text
+enc_out.shape = (16, 100, 512)
+```
+
+#### 12.2.4 生成 Decoder 的两种 Mask
+
+```python
+max_label_len = labels.size(1)
+```
+
+得到 Decoder 输入序列长度 50。
+
+##### ① 因果掩码
+
+```python
+dec_mask = get_subsequent_mask(
+    b, max_label_len, device
+)
+```
+
+屏蔽 Decoder 中未来的 token。
+
+```text
+dec_mask.shape = (16, 50, 50)
+```
+
+##### ② 交叉注意力掩码
+
+```python
+dec_enc_mask = get_enc_dec_mask(
+    b, max_feat_len, X_lens, max_label_len, device
+)
+```
+
+屏蔽 Encoder 中无效的输入位置。
+
+```text
+dec_enc_mask.shape = (16, 50, 100)
+```
+
+到这里，9.1 手写的三个 Mask 函数就全部用上了。
+
+| Mask         | Query 长度 | Key 长度 | shape          |
+| ------------ | ---------- | -------- | -------------- |
+| enc_mask     | 100        | 100      | `(16,100,100)` |
+| dec_mask     | 50         | 50       | `(16,50,50)`   |
+| dec_enc_mask | 50         | 100      | `(16,50,100)`  |
+
+记住 Mask 的通用形状规律。
+
+`(batch_size, Q 长度, K 长度)`
+
+#### 12.2.5 执行 Decoder
+
+```python
+dec_out = self.decoder(
+    labels, enc_out, dec_mask, dec_enc_mask
+)
+```
+
+调用 9.6 实现的 Decoder。
+
+内部完成：
+
+```text
+Token Embedding
+      ↓
+添加位置编码
+      ↓
+Masked Self-Attention
+      ↓
+Cross-Attention ← enc_out
+      ↓
+FFN
+      ↓
+重复执行六层 DecoderLayer
+```
+
+最终得到：
+
+```text
+dec_out.shape = (16, 50, 512)
+```
+
+#### 12.2.6 执行 LM Head
+
+```python
+return self.linear(dec_out)
+```
+
+执行最后一次线性投影。
+
+```text
+(16, 50, 512)
+       ↓
+Linear(512, 26)
+       ↓
+(16, 50, 26)
+```
+
+至此，整个 Transformer 前向传播完成。
+
+------
+
+<a id="sec-12-3"></a>
+
+### 12.3 前向验证
+
+这一小节的代码可以直接写在 `transformer.py` 文件的最下面，与各个类同级。
+
+#### 12.3.1 定义程序入口和模型参数
+
+```python
+if __name__ == "__main__":
+
+    batch_size = 16
+    max_feat_len = 100
+    max_label_len = 50
+    fbank_dim = 80
+    hidden_dim = 512
+    vocab_size = 26
+```
+
+`if __name__ == "__main__":` 表示直接运行当前 Python 文件时，才执行下面的测试代码。其他文件通过 `import` 导入这个模块时，会跳过这部分。
+
+| 参数          | 含义                          |
+| ------------- | ----------------------------- |
+| batch_size    | 一次处理 16 个样本            |
+| max_feat_len  | 每个输入样本最多 100 个语音帧 |
+| max_label_len | Decoder 输入长度为 50         |
+| fbank_dim     | 每个语音帧有 80 个特征        |
+| hidden_dim    | Transformer 隐藏维度为 512    |
+| vocab_size    | 目标词表有 26 个 token        |
+
+Fbank 是 Filter Bank（滤波器组）特征，是一种常用的语音特征表示方式。
+
+#### 12.3.2 随机生成测试数据
+
+```python
+fbank_feature = torch.randn(
+    batch_size, max_feat_len, fbank_dim
+)
+```
+
+`torch.randn()` 从标准正态分布中生成随机浮点数，模拟输入特征。
+
+```text
+fbank_feature.shape = (16, 100, 80)
+```
+
+------
+
+```python
+feat_lens = torch.randint(
+    1, max_feat_len, (batch_size,)
+)
+```
+
+`torch.randint()` 用来生成随机整数，取值范围左闭右开。
+
+这里随机生成 16 个范围在 `[1, 100)` 内的整数。
+
+例如：
+
+```text
+tensor([80, 65, 32, 78, 91, 45, ...])
+```
+
+表示第一个样本有 80 个有效帧，剩余 20 个位置需要被掩码屏蔽。
+
+------
+
+```python
+labels = torch.randint(
+    0, vocab_size, (batch_size, max_label_len)
+)
+```
+
+随机生成取值范围为 `[0, 26)` 的 Token ID。
+
+```text
+labels.shape = (16, 50)
+```
+
+例如：
+
+```text
+tensor([
+    [3, 12, 5, 8, 21, ...],
+    [7,  4, 9, 2, 15, ...],
+    ...
+])
+```
+
+这些都是随机测试数据，没有实际语义。
+
+#### 12.3.3 创建 Frontend
+
+```python
+feature_extractor = nn.Linear(
+    fbank_dim, hidden_dim
+)
+```
+
+创建一个从 80 维映射到 512 维的线性层。
+
+#### 12.3.4 创建 Encoder 和 Decoder
+
+这里我将网站的参数整理了一下，方便对比。
+
+```python
+encoder = Encoder(
+    dropout_emb=0.1,
+    dropout_posffn=0.1,
+    dropout_attn=0.,
+    num_layers=6,
+    enc_dim=512,
+    num_heads=8,
+    dff=2048,
+    tgt_len=2048
+)
+decoder = Decoder(
+    dropout_emb=0.1,
+    dropout_posffn=0.1,
+    dropout_attn=0.,
+    num_layers=6,
+    dec_dim=512,
+    num_heads=8,
+    dff=2048,
+    tgt_len=2048,
+    tgt_vocab_size=26
+)
+```
+
+这里需要区分几个容易混淆的数字。
+
+- `100` 是本次 Encoder 输入的序列长度。
+- `50` 是本次 Decoder 输入的序列长度。
+- `tgt_len=2048` 是提前生成的位置编码表容量。
+- `dff=2048` 是 FFN 中间层的特征维度。
+
+后面两个 2048 数值相同，含义完全独立。
+
+#### 12.3.5 组装完整模型
+
+```python
+model = Transformer(
+    feature_extractor,
+    encoder,
+    decoder,
+    hidden_dim,
+    vocab_size
+)
+```
+
+调用刚才 9.7 中定义的初始化函数。
+
+此时 `model` 就是一个完整的 Transformer 模型对象，内部包含六层 EncoderLayer 和六层 DecoderLayer。
+
+#### 12.3.6 执行前向传播
+
+```python
+logits = model(fbank_feature, feat_lens, labels)
+
+print(f"logits shape: {logits.shape}")
+```
+
+执行 `model(...)` 时，就会自动调用刚刚实现的 `Transformer.forward()`。
+
+预期输出：
+
+```text
+logits shape: torch.Size([16, 50, 26])
+```
+
+<a id="sec-12-4"></a>
+
+### 12.4 如何理解最终输出的 `(16, 50, 26)`？
+
+这是整个实践中非常重要的一点。
+
+```python
+logits[0, 0, :]
+```
+
+表示第一个样本、第一个预测位置，对词表中全部 26 个候选 token 的打分。
+
+假设得到：
+
+```text
+[1.2, 0.5, 3.8, 2.1, ..., 0.7]
+```
+
+如果需要转换成概率，可以执行：
+
+```python
+probs = torch.softmax(logits, dim=-1)
+```
+
+如果需要直接选出每个位置得分最高的 Token ID，可以执行：
+
+```python
+predictions = logits.argmax(dim=-1)
+```
+
+得到：
+
+```text
+predictions.shape = (16, 50)
+```
+
+这里也要注意，网站最后一行返回的是 **logits（原始分数）**，尚未经过 Softmax。
+
+<a id="sec-12-5"></a>
+
+### 12.5 实际运行验证结果
+
+我已经在你的 WSL PyTorch 虚拟环境中，使用你保存的 Encoder 等组件和网站的完整参数配置进行了测试。由于磁盘中的代码目前还没有保存 Decoder，我在内存中临时实现了后续部分，没有修改你的源文件。
+
+| 验证项目                        | 实际结果         |
+| ------------------------------- | ---------------- |
+| Frontend 输出                   | `(16, 100, 512)` |
+| Encoder 输出                    | `(16, 100, 512)` |
+| Decoder 输出                    | `(16, 50, 512)`  |
+| LM Head 输出                    | `(16, 50, 26)`   |
+| 输出是否存在 NaN 或 Inf         | 无               |
+| 修改 PAD 数据对输出的影响       | 0                |
+| 修改未来 token 对历史输出的影响 | 0                |
+
+全部通过。
+
+你自己敲完代码之后，可以在 VS Code 的 WSL 终端中，从仓库根目录运行：
+
+```bash
+python code/transformer/transformer.py
+```
+
+最后记住，**9.8 验证的是模型结构和前向计算能否正常运行。**
+
+目前模型使用随机初始化的权重和随机输入数据，还没有计算损失、反向传播和更新参数，因此暂时不具备实际的翻译或语音识别能力。

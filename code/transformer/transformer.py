@@ -159,10 +159,10 @@ def pos_sinusoid_embedding(seq_len: int, d_model: int) ->torch.Tensor:
     Returns: (seq_len, d_model)
     """
     embeddings = torch.zeros((seq_len, d_model))
-    # arrange函数的功能是生成一个等间隔的数值序列，默认步长是1，左闭右开
+    # arange函数的功能是生成一个等间隔的数值序列，默认步长是1，左闭右开
     # //表示整除运算符，结果向下取整，这里是因为i表示的是维度的索引，所以要去整除2这样就回到了公式中i的定义
     # np.power(m, n)算幂的，第一个参数表示底数，第二个表示指数
-    # 注意这里arrange是从上往下算的（所有行的第1个维度），而且返回值是一个向量
+    # 注意这里arange生成所有位置的下标，每次循环计算位置编码矩阵的第 i 列
     for i in range(d_model):
         f = torch.sin if i % 2 == 0 else torch.cos
         embeddings[:,i] = f (
@@ -261,3 +261,158 @@ class Encoder(nn.Module):
         for layer in self.layers:
             out = layer(out, mask)
         return out
+
+
+class DecoderLayer(nn.Module):
+    # DecoderLayer 比 EncoderLayer 多了一个交叉注意力模块和一组残差连接、LayerNorm
+    # 这是因为在cross attention之后同样有一次残差和归一化
+    def __init__(self, dim: int, n: int, dff: int, dropout_posffn: float, dropout_attn: float):
+        assert dim % n ==0
+        super(DecoderLayer, self).__init__()
+        # //表示整除，向下取整
+        hdim = dim // n
+
+        # 这里千万注意哈，层归一化同样是有两个可训练参数的
+        # 同时要注意区分初始化的过程和前向函数的过程，这两个入参是完全不一样的
+        self.norm1 = nn.LayerNorm(dim)
+        self.norm2 = nn.LayerNorm(dim)
+        self.norm3 = nn.LayerNorm(dim)
+        self.poswise_ffn = PoswiseFFN(dim, dff, p=dropout_posffn)
+        self.dec_attn = MultiHeadAttention(hdim, hdim, dim, n, dropout_attn)  # Masked Self-Attn
+        self.enc_dec_attn = MultiHeadAttention(hdim, hdim, dim, n, dropout_attn)  # Cross-Attn
+
+    def forward(self, dec_in, enc_out, dec_mask, dec_enc_mask):
+        """
+        dec_in:       (batch, dec_len, d_model)  Decoder 当前层输入
+        enc_out:      (batch, enc_len, d_model)  Encoder 最终输出
+        dec_mask:     Causal Mask (batch, dec_len, dec_len)
+        dec_enc_mask: Cross-Attn Mask (batch, dec_len, enc_len)
+        """
+
+        # 1. Masked Self-Attention（对应第 4.2 节）
+        residual = dec_in
+        context = self.dec_attn(dec_in, dec_in, dec_in, dec_mask)
+        dec_out = self.norm1(residual + context)
+
+        # 2. Cross-Attention（对应第 4.3 节）：Q 来自 Decoder，K/V 来自 Encoder
+        residual = dec_out
+        # 可以直观理解为，Decoder 带着自己当前的需求（Q），去 Encoder 提供的信息中进行匹配（K），然后提取需要的信息（V）。
+        context = self.enc_dec_attn(dec_out, enc_out, enc_out, dec_enc_mask)
+        dec_out = self.norm2(residual + context)
+
+        # 3. 前馈网络 + 残差连接 + LayerNorm
+        residual = dec_out
+        out = self.poswise_ffn(dec_out)
+        dec_out = self.norm3(residual + out)
+        return dec_out
+
+
+class Decoder(nn.Module):
+    def __init__(self, dropout_emb, dropout_posffn, dropout_attn,
+                 num_layers, dec_dim, num_heads, dff, tgt_len, tgt_vocab_size):
+        super(Decoder, self).__init__()
+        # Word Embedding：将 token ID 映射为 d_model 维向量
+        self.tgt_emb = nn.Embedding(tgt_vocab_size, dec_dim)
+        self.dropout_emb = nn.Dropout(p=dropout_emb)
+        # 固定正弦位置编码
+        self.pos_emb = nn.Embedding.from_pretrained(
+            pos_sinusoid_embedding(tgt_len, dec_dim), freeze=True
+        )
+        self.layers = nn.ModuleList(
+            [
+                DecoderLayer(dec_dim, num_heads, dff, dropout_posffn, dropout_attn)
+                for _ in range(num_layers)
+            ]
+        )
+
+    def forward(self, labels, enc_out, dec_mask, dec_enc_mask):
+        # 这里的label表示token ID 序列， labels: (batch, dec_len) token ID 序列
+        tgt_emb = self.tgt_emb(labels)
+
+        """
+        labels.size(1)
+        # 4
+        positions = torch.arange(4)
+        # tensor([0, 1, 2, 3])
+        pos_emb = self.pos_emb(positions)
+        # shape (4, 512)
+        """
+        pos_emb = self.pos_emb(torch.arange(labels.size(1), device=labels.device))
+        # pos_emb有自动广播机制，广播到了Batch维度
+        dec_out = self.dropout_emb(tgt_emb + pos_emb)
+        for layer in self.layers:
+            dec_out = layer(dec_out, enc_out, dec_mask, dec_enc_mask)
+        return dec_out
+
+
+class Transformer(nn.Module):
+    def __init__(self, frontend: nn.Module, encoder: Encoder,
+                decoder: Decoder, dec_out_dim: int, vocab: int):
+        super(Transformer, self).__init__()
+        """
+        frontend:    输入特征变换（如从 fbank_dim → d_model 的线性层）
+        dec_out_dim: Decoder 输出维度（= d_model）
+        vocab:       目标词表大小
+        """
+        self.frontend = frontend
+        self.encoder = encoder
+        self.decoder = decoder
+        self.linear = nn.Linear(dec_out_dim, vocab) # LM Head
+
+    def forward(self, X: torch.Tensor, X_lens: torch.Tensor, labels: torch.Tensor):
+        """
+        X:      (batch, enc_len, fbank_dim)  输入特征序列
+        X_lens: (batch,)                      每个样本的实际输入长度
+        labels: (batch, dec_len)              目标 token ID 序列
+        Returns: logits (batch, dec_len, vocab_size)
+        """
+        # .long() 将张量转换为 torch.int64 类型，因为序列长度和 Token ID 都使用整数表示
+        X_lens, labels = X_lens.long(), labels.long()
+        b, device = X.size(0), X.device
+
+        # Frontend + Encoder（对应第 3 节 Encoder 结构）
+        out = self.frontend(X)
+        max_feat_len = out.size(1)
+        # enc_mask.shape = (16, 100, 100)
+        enc_mask = get_len_mask(b, max_feat_len, X_lens, device)
+        enc_out = self.encoder(out, X_lens, enc_mask)
+
+        # Decoder（对应第 4 节 Decoder 结构）
+        max_label_len = labels.size(1)
+        dec_mask = get_subsequent_mask(b, max_label_len, device)
+        dec_enc_mask = get_enc_dec_mask(b, max_feat_len, X_lens, max_label_len, device)
+        dec_out = self.decoder(labels, enc_out, dec_mask, dec_enc_mask)
+
+        # LM Head
+        return self.linear(dec_out)
+
+
+if __name__ == "__main__":
+    batch_size    = 16
+    max_feat_len  = 100    # Encoder 输入序列最大长度
+    max_label_len = 50     # Decoder 目标序列最大长度
+    fbank_dim     = 80     # 输入特征维度（如 80 维 Fbank）
+    hidden_dim    = 512    # d_model
+    vocab_size    = 26     # 词表大小
+
+    # 随机生成测试数据
+    fbank_feature = torch.randn(batch_size, max_feat_len, fbank_dim)
+    feat_lens = torch.randint(1, max_feat_len, (batch_size, ))
+    labels = torch.randint(0, vocab_size, (batch_size, max_label_len))
+
+    feature_extractor = nn.Linear(fbank_dim, hidden_dim)
+    encoder = Encoder(
+        dropout_emb=0.1, dropout_posffn=0.1, dropout_attn=0.,
+        num_layers=6, enc_dim=hidden_dim, num_heads=8, dff=2048, tgt_len=2048,
+    )
+    decoder = Decoder(
+        dropout_emb=0.1, dropout_posffn=0.1, dropout_attn=0.,
+        num_layers=6, dec_dim=hidden_dim, num_heads=8, dff=2048,
+        tgt_len=2048, tgt_vocab_size=vocab_size,
+    )
+
+    model = Transformer(feature_extractor, encoder, decoder, hidden_dim, vocab_size)
+
+    logits = model(fbank_feature, feat_lens, labels)
+    print(f"logits shape: {logits.shape}")
+    # 输出：logits shape: torch.Size([16, 50, 26])
