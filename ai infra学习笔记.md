@@ -62,6 +62,34 @@
             - [④ Decoder Block](#sec-4-2-2-4)
             - [⑤ 主要流程](#sec-4-2-2-5)
             - [⑥ 为什么 Decoder-only 对工程来说最友好呢](#sec-4-2-2-6)
+- **[5. PyTorch 框架](#sec-5)**
+    - [5.1 Tensor 的形状、设备和数据类型](#sec-5-1)
+        - [1. 创建张量和变换形状](#sec-5-1-1)
+        - [2. 从 seq_len 理解位置索引和设备](#sec-5-1-2)
+        - [3. dtype 和占用空间](#sec-5-1-3)
+    - [5.2 自动微分和梯度](#sec-5-2)
+        - [1. 有确定数值的 w 为什么还能求导](#sec-5-2-1)
+        - [2. 向量和矩阵的梯度是什么形状](#sec-5-2-2)
+        - [3. 梯度为什么要清零](#sec-5-2-3)
+        - [4. 从四条样本学出一条直线](#sec-5-2-4)
+    - [5.3 nn.Module 如何组织模型](#sec-5-3)
+        - [1. 用两层 MLP 识别手写数字](#sec-5-3-1)
+        - [2. 参数量、常用层和模型状态](#sec-5-3-2)
+    - [5.4 完整训练循环](#sec-5-4)
+        - [1. Dataset、DataLoader、Batch 和 Epoch](#sec-5-4-1)
+        - [2. 从预测分数到参数更新](#sec-5-4-2)
+        - [3. 评估、学习率调度和断点恢复](#sec-5-4-3)
+    - [5.5 GPU 训练、混合精度和显存](#sec-5-5)
+        - [1. 模型和数据放在哪里](#sec-5-5-1)
+        - [2. autocast 和 GradScaler](#sec-5-5-2)
+        - [3. 如何统计显存](#sec-5-5-3)
+    - [5.6 用 Profiler 找训练瓶颈](#sec-5-6)
+        - [1. 测量一次训练更新](#sec-5-6-1)
+        - [2. 读懂结果并定位瓶颈](#sec-5-6-2)
+    - [5.7 把训练循环接到手写 Transformer 上](#sec-5-7)
+        - [1. 为什么 Decoder 输入和答案要错开一位](#sec-5-7-1)
+        - [2. 三种注意力掩码和损失里的 PAD](#sec-5-7-2)
+    - [5.8 总结和自我检验](#sec-5-8)
 
 ---
 
@@ -4117,3 +4145,562 @@ $$
 **Scaling 路径清晰**。想要更大的模型？增加层数、增加宽度、增加头数——三个旋钮，效果可预测。不需要纠结 Encoder 和 Decoder 的比例分配。
 
 **训练数据利用率高**。“预测下一个 token” 的训练目标意味着每个 token 都产生一个训练信号（loss），数据利用率接近 100%。而 Encoder-Decoder 的训练信号只在 Decoder 部分产生，Encoder 的梯度全靠 Decoder 的 loss 回传。
+
+<a id="sec-5"></a>
+
+## 5. PyTorch 框架
+
+对应教程第四章 [PyTorch 框架快速入门篇](https://caomaolufei.github.io/AIInfraGuide/guides/模块一-前置知识/pyroch/pytorch框架入门/)。前面手写的 [Transformer](./code/transformer/transformer.py) 已经能输出 `(16, 50, 26)` 的 logits，表示 16 个样本、每个样本 50 个位置、每个位置对 26 个候选 token 的打分。接下来要让正确答案参与计算，用预测误差调整模型参数。
+
+```text
+取一批数据 → 前向传播 → 计算损失 → 反向传播 → 更新参数
+    ↑                                           │
+    └────────────── 继续取下一批数据 ─────────────┘
+```
+
+<a id="sec-5-1"></a>
+
+### 5.1 Tensor 的形状、设备和数据类型
+
+<a id="sec-5-1-1"></a>
+
+#### 1. 创建张量和变换形状
+
+看一个张量时，先确认 `shape`（各维的大小）、`dtype`（每个元素的类型）和 `device`（存在哪个设备上）。分析数据搬运时再看 `stride()` 和 `is_contiguous()`。
+
+```python
+import torch
+
+x = torch.arange(6).reshape(2, 3)
+print(x.shape, x.dtype, x.device)  # torch.Size([2, 3]) torch.int64 cpu
+print(x.stride())                  # (3, 1)
+```
+
+| 写法 | 用途 |
+|---|---|
+| `torch.tensor([1., 2.])` | 从已有数值创建张量 |
+| `torch.zeros(2, 3)`、`torch.ones(2, 3)` | 创建全零、全一张量 |
+| `torch.randn(2, 3)` | 从标准正态分布采样 |
+| `torch.zeros_like(x)` | 沿用 `x` 的形状、类型和设备创建全零张量 |
+| `torch.from_numpy(a)` | 从兼容的 NumPy 数组创建共享底层内存的 CPU 张量 |
+
+下面两种操作都能得到 `(3, 2)`，读出的元素顺序却不同。
+
+```text
+x                  x.reshape(3, 2)       x.permute(1, 0)
+[[0, 1, 2],        [[0, 1],              [[0, 3],
+ [3, 4, 5]]         [2, 3],               [1, 4],
+                    [4, 5]]               [2, 5]]
+```
+
+- `view` 要求原有的形状和步长与新形状兼容。`reshape` 能共享存储时就共享，必要时会复制。
+- `permute` 重新排列各维，`transpose` 交换指定的两个维度。转置后如果要连续存储，可以调用 `contiguous()`。
+- `x.unsqueeze(0)` 把形状变成 `(1, 2, 3)`。再调用 `squeeze(0)` 就移除了第 0 维。指定维度可以避免意外删掉大小为 1 的 batch 维。
+
+<a id="sec-5-1-2"></a>
+
+#### 2. 从 seq_len 理解位置索引和设备
+
+```python
+import torch
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+X = torch.randn(2, 3, 512, device=device)
+seq_len = X.size(1)
+positions = torch.arange(seq_len, device=X.device)
+print(positions.tolist())  # [0, 1, 2]
+```
+
+`X` 的三维依次是 batch 大小、序列长度和特征维度。`seq_len` 取第 1 维的大小，等于 3。假如两个样本的有效长度 `X_lens` 是 `[3, 2]`，第二条样本的最后一个位置就是补齐的位置。语音 Encoder 中这里数的是特征帧，文本 Decoder 中数的是 token。
+
+`positions` 只存三个行号。把它传给 `self.pos_emb(positions)`，位置编码表会取出三行，每行 512 个数，得到 `(3, 512)`。再和 `X` 相加时，两个样本共享这份位置编码。
+
+`device=X.device` 让索引直接创建在输入所在的设备上。已有张量可以用 `x = x.to(device)` 转移，回到主机内存用 `x = x.cpu()`。
+
+<a id="sec-5-1-3"></a>
+
+#### 3. dtype 和占用空间
+
+| 数据类型 | 每个元素占用 | 常见用途 |
+|---|---:|---|
+| FP32 | 4 字节 | 常规训练参数、精度要求较高的运算 |
+| FP16 | 2 字节 | 低精度计算，数值范围相对较小 |
+| BF16 | 2 字节 | 指数位数与 FP32 相同，有效精度较低 |
+| INT64 | 8 字节 | token ID、位置索引和类别编号 |
+
+按元素计算，张量的数据量是 `x.numel() * x.element_size()` 字节。70 亿个权重使用 FP32 需要 28 GB，使用 BF16 需要 14 GB。这里仅算权重，训练还要为梯度、优化器状态和中间结果留出空间。
+
+<a id="sec-5-2"></a>
+
+### 5.2 自动微分和梯度
+
+<a id="sec-5-2-1"></a>
+
+#### 1. 有确定数值的 w 为什么还能求导
+
+`w = torch.tensor(1.0, requires_grad=True)` 创建的是**零维张量**，形状为 `()`。1.0 是参数当前的取值。求导时关心的是，在这个位置附近稍微改变 $w$，损失会怎么变。`torch.tensor([1.0])` 则是一维张量，形状为 `(1,)`。
+
+设输入 $x=2$，真实答案 $t=5$，参数从 $w=1$、$b=0$ 开始。
+
+$$
+\hat y=wx+b=2,\qquad L=(\hat y-t)^2=9
+$$
+
+前向传播时，PyTorch 把参与求导的运算及其依赖关系记录成计算图。反向传播时沿图使用链式法则。令 $u=wx+b-t$，则 $L=u^2$。对 $w$ 求偏导时，$x$、$b$ 和 $t$ 都视为常数。
+
+$$
+\frac{\partial L}{\partial w}
+=\frac{\partial L}{\partial u}\frac{\partial u}{\partial w}
+=2u\cdot x
+=2(2-5)\times 2=-12
+$$
+
+$$
+\frac{\partial L}{\partial b}
+=2u\cdot 1=2(2-5)=-6
+$$
+
+**对 $w$ 求导时最后多乘的 $x$，来自内层函数 $wx+b-t$ 对 $w$ 的导数。** 两个偏导数组成梯度 $\nabla L=(-12,-6)$。沿负梯度走一小步可以降低损失。
+
+```python
+import torch
+
+w = torch.tensor(1.0, requires_grad=True)
+b = torch.tensor(0.0, requires_grad=True)
+loss = (w * 2 + b - 5) ** 2
+loss.backward()
+print(w.grad, b.grad)  # tensor(-12.) tensor(-6.)
+
+with torch.no_grad():
+    w -= 0.01 * w.grad
+    b -= 0.01 * b.grad
+```
+
+更新时用 `torch.no_grad()`，避免记录这次手动修改参数的运算。更新后 $w=1.12$、$b=0.06$，预测值从 2 变成 2.3，损失从 9 降到 7.29。
+
+<a id="sec-5-2-2"></a>
+
+#### 2. 向量和矩阵的梯度是什么形状
+
+```python
+import torch
+
+w = torch.tensor([1.0, 0.0], requires_grad=True)
+x = torch.tensor([2.0, 3.0])
+pred = w @ x               # 点积，1 × 2 + 0 × 3 = 2
+loss = (pred - 5) ** 2
+loss.backward()
+print(w.grad)              # tensor([-12., -18.])
+```
+
+此时 $\hat y=w_1x_1+w_2x_2$。两个分量的梯度分别为 $2(2-5)\times2=-12$ 和 $2(2-5)\times3=-18$。
+
+**参数的梯度与该参数形状相同。** 多头注意力中若 `W_Q.weight` 的形状为 `(512, 512)`，反向传播后它的梯度也有 262144 个元素。每个位置都表示损失对相应权重的偏导数。
+
+默认情况下，需要梯度的叶子张量会把梯度累积到 `.grad`。单元素的浮点损失可直接调用 `backward()`。对多元素输出反向传播时，需要提供上游梯度，或先按目标用 `mean()`、`sum()` 等归约。
+
+<a id="sec-5-2-3"></a>
+
+#### 3. 梯度为什么要清零
+
+```python
+import torch
+
+x = torch.tensor(1.0, requires_grad=True)
+(x * 2).backward()
+print(x.grad)  # 2
+(x * 3).backward()
+print(x.grad)  # 5，前一次的 2 加上这一次的 3
+x.grad.zero_()
+```
+
+通常每次独立更新前用 `optimizer.zero_grad()` 清除旧梯度。如果显存一次只容纳 16 条样本，想用 64 条的平均梯度更新一次，可以在开始时清零，然后连续计算 4 批梯度，最后执行一次 `optimizer.step()`。四批等大且各自的 loss 都是样本均值时，每批执行 `(loss / 4).backward()`。若每批有效 token 数不同，需要按各批有效 token 数加权。
+
+<a id="sec-5-2-4"></a>
+
+#### 4. 从四条样本学出一条直线
+
+用均方误差衡量整批预测偏差。下面用最基础的随机梯度下降优化器 SGD 实现与手动更新相同的计算。
+
+```python
+import torch
+
+xs = torch.tensor([1., 2., 3., 4.])
+ys = torch.tensor([3., 5., 7., 9.])
+w = torch.tensor(0.0, requires_grad=True)
+b = torch.tensor(0.0, requires_grad=True)
+opt = torch.optim.SGD([w, b], lr=0.01)
+
+for step in range(2000):
+    opt.zero_grad()
+    pred = w * xs + b
+    loss = ((pred - ys) ** 2).mean()
+    loss.backward()
+    opt.step()
+
+print(w.item(), b.item())  # 约 2.0002 和 0.9993
+```
+
+| 已更新次数 | $w$ | $b$ | 用当前参数计算的均方误差 |
+|---:|---:|---:|---:|
+| 0 | 0 | 0 | 41 |
+| 1 | 0.35 | 0.12 | 28.4532 |
+| 100 | 2.0722 | 0.7876 | 0.00753 |
+| 2000 | 2.0002 | 0.9993 | 约 $8.6\times10^{-8}$ |
+
+循环里的 `loss` 记录的是本次更新**之前**的误差。要看新参数的误差，需要再计算一次预测和损失。
+
+<a id="sec-5-3"></a>
+
+### 5.3 nn.Module 如何组织模型
+
+<a id="sec-5-3-1"></a>
+
+#### 1. 用两层 MLP 识别手写数字
+
+MNIST 的每张灰度图有 $28\times28=784$ 个像素。下面这个多层感知机（MLP）为每张图输出 10 个分数，依次对应数字 0 到 9。后面训练、评估和性能分析沿用这个模型。
+
+```python
+import torch
+from torch import nn
+
+class DigitMLP(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.flatten = nn.Flatten()
+        self.fc1 = nn.Linear(784, 256)
+        self.relu = nn.ReLU()
+        self.dropout = nn.Dropout(0.1)
+        self.fc2 = nn.Linear(256, 10)
+
+    def forward(self, images):
+        x = self.flatten(images)       # (B, 1, 28, 28) → (B, 784)
+        x = self.relu(self.fc1(x))     # (B, 256)
+        return self.fc2(self.dropout(x))  # (B, 10)
+
+model = DigitMLP()
+print(model(torch.randn(32, 1, 28, 28)).shape)  # torch.Size([32, 10])
+```
+
+`__init__` 在创建模型时建立各层，`forward` 描述每批输入怎么经过这些层。调用 `model(images)` 时，`nn.Module` 会调用 `forward` 并处理已注册的钩子。同一批 32 张图片共享同一套参数。
+
+<a id="sec-5-3-2"></a>
+
+#### 2. 参数量、常用层和模型状态
+
+```python
+for name, p in model.named_parameters():
+    print(name, tuple(p.shape))
+
+total = sum(p.numel() for p in model.parameters() if p.requires_grad)
+print(total)                     # 203530 个可训练参数
+print(model.state_dict().keys())
+```
+
+| 参数 | 形状 | 元素数 |
+|---|---|---:|
+| `fc1.weight` | `(256, 784)` | 200704 |
+| `fc1.bias` | `(256,)` | 256 |
+| `fc2.weight` | `(10, 256)` | 2560 |
+| `fc2.bias` | `(10,)` | 10 |
+
+`nn.Linear` 计算 $XW^\top+b$，每个输出特征对应一个偏置。偏置沿 batch 维广播，因此参数量与 batch 大小无关。`parameters()` 把参数交给优化器，`named_parameters()` 适合逐个检查名称、形状和梯度，`state_dict()` 包含参数及需要持久保存的缓冲区。
+
+回到 Transformer，`nn.Embedding` 按 ID 查表，`nn.Linear` 负责 Q/K/V 投影，`nn.LayerNorm` 对指定特征维归一化，`nn.Dropout` 在训练时随机将部分元素置零。`nn.ModuleList` 注册多层 Encoder，具体怎么调用由 `forward` 决定。各层只需依次传递一个输出时，可以用 `nn.Sequential`。
+
+<a id="sec-5-4"></a>
+
+### 5.4 完整训练循环
+
+<a id="sec-5-4-1"></a>
+
+#### 1. Dataset、DataLoader、Batch 和 Epoch
+
+`Dataset` 描述数据集中有哪些样本。按下标取样的数据集通常用 `__len__` 返回样本数，`__getitem__(i)` 返回第 $i$ 条数据和标签。`DataLoader` 负责打乱顺序、取样和组批。
+
+以下 MNIST 示例需要安装与 PyTorch 兼容的 `torchvision`，首次运行会把数据集下载到 `./data`。按顺序运行 5.3 的模型定义和本节代码即可。
+
+```python
+from torch.utils.data import DataLoader
+from torchvision import datasets, transforms
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+transform = transforms.Compose([
+    transforms.ToTensor(),
+    transforms.Normalize((0.1307,), (0.3081,)),
+])
+train_set = datasets.MNIST("./data", train=True, transform=transform, download=True)
+test_set = datasets.MNIST("./data", train=False, transform=transform, download=True)
+train_loader = DataLoader(train_set, batch_size=128, shuffle=True,
+                          num_workers=2, pin_memory=device.type == "cuda")
+test_loader = DataLoader(test_set, batch_size=128, shuffle=False)
+```
+
+- **Batch** 是一次送进模型的数据。满批时，图片形状为 `(128, 1, 28, 28)`，标签形状为 `(128,)`。
+- **Step** 在这里指一次优化器更新。梯度累积时，多批数据可以只更新一次。
+- **Epoch** 是完整遍历一轮训练集。1000 条样本按每批 128 条分组，可以得到 7 批 128 条和最后 1 批 104 条。设置 `drop_last=True` 会丢弃最后不足一批的样本。
+- `num_workers` 控制取数据的子进程数。`pin_memory=True` 使用页锁定主机内存，配合 `non_blocking=True` 有助于更高效地向 GPU 传输数据。
+
+<a id="sec-5-4-2"></a>
+
+#### 2. 从预测分数到参数更新
+
+```python
+model = DigitMLP().to(device)
+criterion = nn.CrossEntropyLoss()
+optimizer = torch.optim.AdamW(model.parameters(), lr=0.001)
+epochs = 5
+scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
+
+def train_step(images, labels):
+    optimizer.zero_grad()
+    logits = model(images)            # 每张图片对应 10 个分数
+    loss = criterion(logits, labels)  # 默认对这批样本的损失取平均
+    loss.backward()                   # 计算并累积梯度
+    optimizer.step()                  # 使用梯度更新参数
+    return loss.detach()
+```
+
+例如真实数字是 7，模型给数字 7 的概率是 0.8，这张图片的交叉熵就是 $-\ln(0.8)\approx0.223$。`CrossEntropyLoss` 接收未归一化的 logits 和真实类别编号，内部会计算所需的对数概率，调用前无需再做 Softmax。
+
+**`backward()` 结束时权重还没变，`step()` 才会修改权重。** 基础 SGD 按 $w\leftarrow w-\eta\,\partial L/\partial w$ 更新。AdamW 还会利用历史梯度信息调整更新幅度，并单独处理权重衰减。`detach()` 让返回的损失数值脱离计算图，方便记录。
+
+<a id="sec-5-4-3"></a>
+
+#### 3. 评估、学习率调度和断点恢复
+
+```python
+def accuracy(loader):
+    model.eval()
+    correct = torch.zeros((), device=device, dtype=torch.long)
+    with torch.no_grad():
+        for images, labels in loader:
+            images, labels = images.to(device), labels.to(device)
+            predicted = model(images).argmax(dim=1)
+            correct += (predicted == labels).sum()
+    return correct.item() / len(loader.dataset)
+
+for epoch in range(epochs):
+    model.train()
+    for images, labels in train_loader:
+        images = images.to(device, non_blocking=True)
+        labels = labels.to(device, non_blocking=True)
+        loss = train_step(images, labels)
+
+    scheduler.step()
+    print(f"第 {epoch + 1} 轮，准确率 {accuracy(test_loader):.2%}")
+    torch.save({
+        "epoch": epoch,
+        "model": model.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "scheduler": scheduler.state_dict(),
+    }, "checkpoint.pt")
+```
+
+- `model.train()` 启用训练模式。`model.eval()` 切换到评估模式，关闭 Dropout 等层的训练行为。`torch.no_grad()` 单独控制是否记录梯度计算图。
+- `argmax(dim=1)` 从每张图片的 10 个分数里取最大值的下标，再与真实标签逐个比较。
+- 学习率决定更新步幅。这里每轮结束调用一次余弦调度器。另一种选择 `StepLR(optimizer, step_size=10, gamma=0.1)` 在每轮调用一次的情况下，每 10 轮将学习率乘以 0.1。
+
+要在某一轮结束后恢复训练，先按原配置创建模型、优化器和调度器，再加载同一个检查点的状态。
+
+```python
+ckpt = torch.load("checkpoint.pt", map_location=device, weights_only=True)
+model.load_state_dict(ckpt["model"])
+optimizer.load_state_dict(ckpt["optimizer"])
+scheduler.load_state_dict(ckpt["scheduler"])
+start_epoch = ckpt["epoch"] + 1
+# 续训时将外层循环改为 for epoch in range(start_epoch, epochs):
+```
+
+只保存模型权重就能用于推理。续训还需要知道此前的学习率、优化器的历史状态和进度。如果要精确复现中断前的数据顺序及随机操作，还要保存相应的采样器和随机数状态。
+
+<a id="sec-5-5"></a>
+
+### 5.5 GPU 训练、混合精度和显存
+
+<a id="sec-5-5-1"></a>
+
+#### 1. 模型和数据放在哪里
+
+```text
+硬盘中的数据 → CPU 内存中的 batch → GPU 显存中的输入和标签
+                                         ↓
+                             前向传播、反向传播、更新参数
+```
+
+模型通常在训练循环外用 `model.to(device)` 搬到 GPU，再创建优化器。训练时按批搬运输入和标签。遇到设备不匹配，先检查 `next(model.parameters()).device`、`images.device` 和 `labels.device`，再检查 `forward` 中临时创建的索引和掩码。
+
+<a id="sec-5-5-2"></a>
+
+#### 2. autocast 和 GradScaler
+
+自动混合精度（AMP）按算子的特点选择计算精度。矩阵乘法适合用 BF16 或 FP16 加速，部分对精度敏感的运算仍使用 FP32。下面两种写法都是单次训练更新的示例，任选一种替换常规更新。假设已经执行 `model.train()`，模型、输入和标签都在 CUDA 设备上。
+
+在 RTX 5090 上可以先用 BF16。将前向传播和损失计算放进 `autocast`，反向传播放在上下文外。
+
+```python
+optimizer.zero_grad()
+with torch.autocast("cuda", dtype=torch.bfloat16):
+    loss = criterion(model(images), labels)
+loss.backward()
+optimizer.step()
+```
+
+FP16 的数值范围较小，$10^{-8}$ 这样的小梯度转换成 FP16 时可能变成 0。`GradScaler` 先放大损失，使反向传播中的梯度也按比例放大，再在更新前还原梯度尺度。如果检测到无穷大或 NaN，它会跳过这次更新并调整缩放系数。BF16 通常不需要这一步。
+
+```python
+scaler = torch.amp.GradScaler("cuda")  # 在整个训练循环开始前创建一次
+
+# 下面的操作每批执行一次
+optimizer.zero_grad()
+with torch.autocast("cuda", dtype=torch.float16):
+    loss = criterion(model(images), labels)
+scaler.scale(loss).backward()
+scaler.step(optimizer)
+scaler.update()
+```
+
+<a id="sec-5-5-3"></a>
+
+#### 3. 如何统计显存
+
+显存里除了参数，还有梯度、优化器状态、为反向传播保存的中间激活和临时计算空间。混合精度可以减少部分激活的占用，训练峰值显存未必减半。
+
+```python
+torch.cuda.reset_peak_memory_stats()
+loss = train_step(images, labels)
+current = torch.cuda.memory_allocated() / 1024**2
+peak = torch.cuda.max_memory_allocated() / 1024**2
+print(f"当前 {current:.1f} MiB，峰值 {peak:.1f} MiB")
+print(torch.cuda.memory_summary(abbreviated=True))
+```
+
+`memory_allocated()` 统计当前张量占用，`memory_reserved()` 还包含 PyTorch 缓存分配器保留的空间。重置峰值统计不会释放已占用的显存。比较 FP32 和 BF16 时，用相同模型、批大小和预热步骤，分别在独立进程中测量，避免上一组模型和优化器占用影响下一组。遇到显存不足（OOM），可以先减小单批大小，再用梯度累积维持每次更新的样本数。
+
+<a id="sec-5-6"></a>
+
+### 5.6 用 Profiler 找训练瓶颈
+
+<a id="sec-5-6-1"></a>
+
+#### 1. 测量一次训练更新
+
+先预热几次，避免把第一次调用的初始化开销当成稳定的每步耗时。沿用 5.4 的模型和训练数据，在 GPU 上分别标记取数据、搬运、前向、反向和参数更新。预热和测量都会更新模型参数。
+
+```python
+from torch.profiler import ProfilerActivity, profile, record_function
+
+model.train()
+batches = iter(train_loader)
+for _ in range(3):
+    images, labels = next(batches)
+    train_step(images.to(device), labels.to(device))
+
+torch.cuda.synchronize()
+with profile(
+    activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+    record_shapes=True,
+    profile_memory=True,
+) as prof:
+    with record_function("get_batch"):
+        images, labels = next(batches)
+    with record_function("to_gpu"):
+        images = images.to(device, non_blocking=True)
+        labels = labels.to(device, non_blocking=True)
+    optimizer.zero_grad()
+    with record_function("forward"):
+        loss = criterion(model(images), labels)
+    with record_function("backward"):
+        loss.backward()
+    with record_function("update"):
+        optimizer.step()
+
+print(prof.key_averages().table(sort_by="cuda_time_total", row_limit=10))
+prof.export_chrome_trace("trace.json")
+```
+
+<a id="sec-5-6-2"></a>
+
+#### 2. 读懂结果并定位瓶颈
+
+`CPU total` 和 `CUDA total` 分别统计主机侧和设备侧的耗时，`Self CUDA` 排除子操作的耗时，`Calls` 记录调用次数。父子操作会嵌套，CPU 和 GPU 也可以并行工作，不能简单把各行时间相加。结合 `trace.json` 的时间线确认 GPU 在哪个阶段空等。
+
+| 观察到的现象 | 下一步检查 |
+|---|---|
+| GPU 在取下一批数据时空闲 | 测试不同的 `num_workers` 和预取量，检查解码与预处理速度 |
+| CPU 和 GPU 之间频繁拷贝 | 检查循环内的 `.cpu()`、`.to(device)`，尽量让中间结果留在 GPU 上 |
+| 每步输出损失时出现等待 | 对 CUDA 张量执行 `loss.item()` 可能需要 CPU 等待结果，降低日志频率后再测 |
+| 很多耗时短、调用频繁的 Kernel | 检查启动开销和中间结果读写，尝试算子融合或 `torch.compile` 后复测 |
+
+例如先乘 2、再加 1、再做 ReLU，分开执行时可能将中间张量反复写入和读出显存。融合后有机会让中间值留在寄存器中。这和 [融合交叉熵](#sec-3-8) 减少中间结果读写的思路相同。
+
+<a id="sec-5-7"></a>
+
+### 5.7 把训练循环接到手写 Transformer 上
+
+<a id="sec-5-7-1"></a>
+
+#### 1. 为什么 Decoder 输入和答案要错开一位
+
+以翻译“猫追狗”为例。`BOS` 表示开始，`EOS` 表示结束。为便于说明，假设每个英文单词各对应一个 token。
+
+```text
+完整目标序列     <BOS>    cat    chases    dog    <EOS>
+Decoder 输入     <BOS>    cat    chases    dog
+监督目标          cat     chases   dog     <EOS>
+```
+
+第一个位置只能看到 Decoder 输入中的 `<BOS>`，同时通过交叉注意力读取有效的 Encoder 输出，从而预测 `cat`。第二个位置还能看到 `cat`，再预测 `chases`。训练时所有位置可以并行计算，因果掩码限制每个位置能读取的范围。
+
+<a id="sec-5-7-2"></a>
+
+#### 2. 三种注意力掩码和损失里的 PAD
+
+| 机制 | 解决的问题 |
+|---|---|
+| Encoder 自注意力的长度掩码 | 让有效输入帧忽略补齐的帧 |
+| Decoder 自注意力的因果掩码 | 防止当前位置读到后面的目标 token |
+| 交叉注意力的长度掩码 | 让 Decoder 查询 Encoder 时忽略补齐的帧 |
+| `ignore_index=pad_id` | 计算损失时跳过正确答案为 PAD 的位置 |
+
+之前随机生成的 `(16, 50)` 标签没有预留 PAD 编号。真实数据若在右侧补齐，因果掩码已经挡住有效位置右边的 PAD，仍要在损失中忽略补齐的目标。若在左侧或中间补齐，还需要显式屏蔽 Decoder 中的 PAD 键。`ignore_index` 只影响损失计算。
+
+下面的函数适用于仓库里的 `Transformer`。假设 `tokens` 是包含 BOS、EOS 并在右侧补齐的整数 ID，`pad_id` 是词表中预留的合法编号。调用前先将模型和输入放在同一设备上，用该模型的参数创建优化器。
+
+```python
+import torch.nn.functional as F
+
+def train_transformer_step(model, optimizer, features, feat_lens, tokens, pad_id):
+    model.train()
+    decoder_input = tokens[:, :-1]  # 去掉最后一列
+    target = tokens[:, 1:]          # 去掉第一列
+    optimizer.zero_grad()
+    logits = model(features, feat_lens, decoder_input)
+    loss = F.cross_entropy(
+        logits.reshape(-1, logits.size(-1)),
+        target.reshape(-1),
+        ignore_index=pad_id,
+    )
+    loss.backward()
+    optimizer.step()
+    return loss.detach()
+```
+
+假设整批目标序列为 `(16, 51)`，错位后两份序列都是 `(16, 50)`。词表有 26 项时，模型给出 `(16, 50, 26)` 的 logits。将前两维合并成 `(800, 26)`，对应 `(800,)` 的目标编号。每行做一次 26 分类，最后只对有效目标求平均。
+
+<a id="sec-5-8"></a>
+
+### 5.8 总结和自我检验
+
+| 问题 | 复习要点 |
+|---|---|
+| `seq_len`、`X_lens` 和隐藏维度如何区分？ | 补齐后的统一长度、每个样本的有效长度、每个位置的特征数 |
+| 为什么 `w` 取值为 1 还能求导？ | 1 是当前取值，求导描述在这一点附近改变参数时损失的变化 |
+| 怎么知道某层是否参与了损失计算？ | 清空梯度后反向传播，检查 `named_parameters()` 中预期参与训练的参数，区分 `grad is None` 和数值为零的梯度 |
+| 训练时最关键的三步是什么？ | `zero_grad()` 清除旧梯度，`backward()` 计算梯度，`step()` 更新参数 |
+| 评估时为什么同时用 `eval()` 和 `no_grad()`？ | 前者切换层的运行模式，后者关闭梯度记录 |
+| 如何恢复训练？ | 恢复模型、优化器、调度器和训练进度 |
+| GPU 显存不足或训练速度慢怎么查？ | 先测峰值显存，用 Profiler 区分加载、传输、计算和同步开销 |
+| 如何用已知的整句答案训练下一词预测？ | 输入和目标错开一位，使用因果掩码，损失忽略 PAD |
+
+参考资料包括 [自动微分](https://docs.pytorch.org/docs/stable/notes/autograd.html)、[自动混合精度](https://docs.pytorch.org/docs/stable/amp.html) 和 [PyTorch Profiler](https://docs.pytorch.org/docs/stable/profiler.html)。
